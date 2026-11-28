@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+authors:
+  - family-names: "Bhatt"
+    given-names: "Ashish"
+    affiliation: "Vellore Institute of Technology"
+    email: "ashish.bhatt@vit.ac.in"
+    orcid: "https://orcid.org/0000-0001-6723-8513"
+title: "SymDEIM: Symbolic Discrete Empirical Interpolation and Automated Derivative Compilation in Nonlinear Model Order Reduction"
+version: 0.1.0
+date-released: 2026-11-28
+url: "https://github.com/ashishbhatt8050/symdeim"
+repository-code: "https://github.com/ashishbhatt8050/symdeim"
+license: MIT
+keywords:
+  - discrete empirical interpolation
+  - model order reduction
+  - hyper-reduction
+  - symbolic computation
+  - automated differentiation
+  - sympy
+  - pymor

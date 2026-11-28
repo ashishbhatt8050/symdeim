@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "symdeim"
+version = "0.1.0"
+description = "Symbolic Discrete Empirical Interpolation and Automated Derivative Compilation for Nonlinear Model Order Reduction"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {file = "LICENSE"}
+authors = [
+    {name = "Ashish Bhatt", email = "ashish.bhatt@vit.ac.in"},
+]
+keywords = [
+    "model-order-reduction",
+    "deim",
+    "qdeim",
+    "hyper-reduction",
+    "symbolic-computation",
+    "sympy",
+    "pymor",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Mathematics",
+]
+dependencies = [
+    "numpy>=1.22",
+    "scipy>=1.9",
+    "sympy>=1.11",
+]
+
+[project.optional-dependencies]
+numba = ["numba>=0.57"]
+pymor = ["pymor>=2023.2"]
+dev = ["pytest>=7.0", "matplotlib>=3.6"]
+all = ["numba>=0.57", "pymor>=2023.2", "matplotlib>=3.6"]
+
+[project.urls]
+Homepage = "https://github.com/ashishbhatt8050/symdeim"
+Repository = "https://github.com/ashishbhatt8050/symdeim"
+Issues = "https://github.com/ashishbhatt8050/symdeim/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
