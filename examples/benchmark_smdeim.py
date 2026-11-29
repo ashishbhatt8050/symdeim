@@ -119,21 +119,42 @@ def run_benchmark(
 
     if plot or save_dir:
         import matplotlib.pyplot as plt
-        from _plot_style import OKABE_ITO_PALETTE, configure_matplotlib, finalize_axes
+        from _plot_style import (
+            OKABE_ITO_PALETTE,
+            _adjust_linear_axis,
+            configure_matplotlib,
+            finalize_axes,
+        )
 
         configure_matplotlib()
-        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.5, 4.5))
-        ax1.semilogy(ell_values, mean_errs, "o-", color=OKABE_ITO_PALETTE[0], linewidth=2)
+        fig, ax1 = plt.subplots(figsize=(6.4, 4.5))
+        ax1.semilogy(
+            ell_values,
+            mean_errs,
+            "o-",
+            color=OKABE_ITO_PALETTE[0],
+            linewidth=2,
+            label="Mean relative Frobenius error",
+        )
         ax1.set_xlabel(r"SMDEIM basis dimension ($\ell$)")
-        ax1.set_ylabel("Mean relative Frobenius error")
-        ax1.set_title(f"Sparse matrix DEIM error (n={n}, nnz={nnz})")
+        ax1.set_ylabel("Mean relative Frobenius error", color=OKABE_ITO_PALETTE[0])
+        ax1.tick_params(axis="y", colors=OKABE_ITO_PALETTE[0])
         finalize_axes(ax1, ell_values, mean_errs, y_log=True, explicit_xticks=ell_values)
 
-        ax2.plot(ell_values, mean_times, "s-", color=OKABE_ITO_PALETTE[1], linewidth=2)
-        ax2.set_xlabel(r"SMDEIM basis dimension ($\ell$)")
-        ax2.set_ylabel("Mean reconstruction time (ms)")
-        ax2.set_title("SMDEIM sparse assembly runtime")
-        finalize_axes(ax2, ell_values, mean_times, explicit_xticks=ell_values)
+        ax2 = ax1.twinx()
+        ax2.plot(
+            ell_values,
+            mean_times,
+            "s--",
+            color=OKABE_ITO_PALETTE[1],
+            linewidth=2,
+            label="Mean online time",
+        )
+        ax2.set_ylabel("Mean online time (ms)", color=OKABE_ITO_PALETTE[1])
+        ax2.tick_params(axis="y", direction="out", colors=OKABE_ITO_PALETTE[1])
+        ax2.spines["top"].set_visible(False)
+        ax2.spines["right"].set_visible(True)
+        _adjust_linear_axis(ax2, np.asarray(mean_times, dtype=float), "y")
 
         fig.tight_layout()
         if save_dir:

@@ -93,7 +93,12 @@ def run_benchmark(
 
     if plot or save_dir:
         import matplotlib.pyplot as plt
-        from _plot_style import OKABE_ITO_PALETTE, configure_matplotlib, finalize_axes
+        from _plot_style import (
+            OKABE_ITO_PALETTE,
+            _adjust_linear_axis,
+            configure_matplotlib,
+            finalize_axes,
+        )
 
         configure_matplotlib()
         mean_err_a = [np.mean(e) for e in hist_err_a]
@@ -101,22 +106,64 @@ def run_benchmark(
         mean_time_a = [np.mean(t) for t in hist_time_a]
         mean_time_b = [np.mean(t) for t in hist_time_b]
 
-        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.5, 4.5))
-        ax1.semilogy(ell_values, mean_err_a, "o-", color=OKABE_ITO_PALETTE[0], linewidth=2, label="Method A (SymDEIM)")
-        ax1.semilogy(ell_values, mean_err_b, "s--", color=OKABE_ITO_PALETTE[1], linewidth=2, label="Method B (numerical)")
+        fig, ax1 = plt.subplots(figsize=(6.4, 4.5))
+        ax1.semilogy(
+            ell_values,
+            mean_err_a,
+            "o-",
+            color=OKABE_ITO_PALETTE[0],
+            linewidth=2,
+            label="Method A (SymDEIM) error",
+        )
+        ax1.semilogy(
+            ell_values,
+            mean_err_b,
+            "s--",
+            color=OKABE_ITO_PALETTE[1],
+            linewidth=2,
+            label="Method B (numerical) error",
+        )
         ax1.set_xlabel(r"Reduced dimension ($\ell$)")
         ax1.set_ylabel(r"Mean relative $L_2$ error")
-        ax1.set_title(f"{dim}D benchmark error vs. basis dimension")
-        finalize_axes(ax1, ell_values, mean_err_a + mean_err_b, y_log=True, explicit_xticks=ell_values)
-        ax1.legend(framealpha=0.9)
+        finalize_axes(
+            ax1, ell_values, mean_err_a + mean_err_b, y_log=True, explicit_xticks=ell_values
+        )
 
-        ax2.plot(ell_values, mean_time_a, "o-", color=OKABE_ITO_PALETTE[0], linewidth=2, label="Method A (SymDEIM)")
-        ax2.plot(ell_values, mean_time_b, "s--", color=OKABE_ITO_PALETTE[1], linewidth=2, label="Method B (numerical)")
-        ax2.set_xlabel(r"Reduced dimension ($\ell$)")
+        ax2 = ax1.twinx()
+        ax2.plot(
+            ell_values,
+            mean_time_a,
+            "^:",
+            color=OKABE_ITO_PALETTE[2],
+            linewidth=2,
+            label="Method A (SymDEIM) time",
+        )
+        ax2.plot(
+            ell_values,
+            mean_time_b,
+            "d-.",
+            color=OKABE_ITO_PALETTE[3],
+            linewidth=2,
+            label="Method B (numerical) time",
+        )
         ax2.set_ylabel("Mean online time (ms)")
-        ax2.set_title(f"{dim}D benchmark runtime vs. basis dimension")
-        finalize_axes(ax2, ell_values, mean_time_a + mean_time_b, explicit_xticks=ell_values)
-        ax2.legend(framealpha=0.9)
+        ax2.spines["top"].set_visible(False)
+        ax2.spines["right"].set_visible(True)
+        ax2.tick_params(axis="y", direction="out")
+        _adjust_linear_axis(
+            ax2, np.asarray(mean_time_a + mean_time_b, dtype=float), "y"
+        )
+
+        h1, l1 = ax1.get_legend_handles_labels()
+        h2, l2 = ax2.get_legend_handles_labels()
+        ax1.legend(
+            h1 + h2,
+            l1 + l2,
+            loc="lower center",
+            bbox_to_anchor=(0.5, 1.02),
+            ncol=2,
+            framealpha=0.9,
+        )
 
         fig.tight_layout()
         if save_dir:

@@ -167,9 +167,13 @@ def main(
         all_x2 = [xf, xr]
         all_y2 = [yf, yr]
         if len(xr) >= 2:
-            r_line = np.logspace(np.log10(xr.min()), np.log10(xr.max()), 50)
             anchor_idx = 1 if len(xr) > 1 else 0
             c_slope2 = yr[anchor_idx] / (xr[anchor_idx] ** 2)
+            y_floor = 0.1 * min(float(yf.min()), float(yr.min()))
+            y_ceil = 2.0 * max(float(yf.max()), float(yr.max()))
+            r_min_line = max(float(xr.min()), float(np.sqrt(y_floor / c_slope2)))
+            r_max_line = min(float(xr.max()), float(np.sqrt(y_ceil / c_slope2)))
+            r_line = np.logspace(np.log10(r_min_line), np.log10(r_max_line), 50)
             y_line = c_slope2 * (r_line**2)
             all_x2.append(r_line)
             all_y2.append(y_line)
