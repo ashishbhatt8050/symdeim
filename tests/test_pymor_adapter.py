@@ -15,7 +15,12 @@ from pymor.operators.numpy import NumpyMatrixOperator  # noqa: E402
 from pymor.reductors.basic import StationaryRBReductor  # noqa: E402
 from pymor.solvers.newton import NewtonSolver  # noqa: E402
 
-from symdeim.pymor_adapter import HAS_PYMOR, SymDEIMOperator  # noqa: E402
+from symdeim import SparseMatrixDEIM, SymDEIM, symbolic_sparse_jacobian  # noqa: E402
+from symdeim.pymor_adapter import (  # noqa: E402
+    HAS_PYMOR,
+    SymDEIMHyperReducedOperator,
+    SymDEIMOperator,
+)
 
 
 def _build_coupled_nonlinear_operator(n: int = 40):
@@ -240,3 +245,220 @@ def test_pymor_edge_cases_and_constant_rows() -> None:
 
     with pytest.raises(ValueError):
         op.restricted([4])
+
+
+def test_symdeim_hyper_reduced_operator_end_to_end_and_quasi_newton() -> None:
+    """Verify SymDEIMHyperReducedOperator offline/online separation and NewtonSolver convergence."""
+    n = 40
+    op, _ = _build_coupled_nonlinear_operator(n=n)
+    x_grid = np.linspace(1.0 / (n + 1), 1.0 - 1.0 / (n + 1), n)
+    rhs_vals = (10.0 * np.sin(np.pi * x_grid)).reshape(-1, 1)
+    rhs_vec = op.range.make_array(rhs_vals)
+
+    snap_solver = NewtonSolver(
+        rtol=1e-12, atol=1e-12, relax=1.0, return_residuals=True, return_stages=True
+    )
+    sol_snaps = op.source.empty()
+    eval_snaps = op.range.empty()
+    jac_snaps = []
+    nz_rows, nz_cols, nz_exprs, jac_shape = symbolic_sparse_jacobian(
+        list(op.expr), op.state_vars
+    )
+
+    for mval in np.linspace(1.0, 6.0, 10):
+        mu_m = op.parameters.parse(float(mval))
+        u_m, info_m = snap_solver.solve(op, rhs_vec, mu=mu_m, return_info=True)
+        sol_snaps.append(u_m)
+        for u_st in info_m["stages"]:
+            eval_snaps.append(op.apply(u_st, mu=mu_m))
+            jac_snaps.append(op.jacobian(u_st, mu=mu_m).matrix)
+        eval_snaps.append(op.apply(u_m, mu=mu_m))
+        jac_snaps.append(op.jacobian(u_m, mu=mu_m).matrix)
+
+    rb, _ = pod(sol_snaps, modes=5, rtol=1e-14)
+    r = len(rb)
+    v_mat = rb.to_numpy()
+    _, cb, _ = qdeim(eval_snaps, modes=16, rtol=1e-14)
+    f_deim = SymDEIM(cb.to_numpy(), method="qdeim")
+    eval_f_ref = f_deim.compile(list(op.expr), state_vars=op.state_vars, parameters=op._param_syms)
+
+    # Moderate rank s=3 (quasi-Newton) vs larger rank s=12 (quadratic)
+    sm_low = SparseMatrixDEIM.from_snapshots(jac_snaps, nz_rows, nz_cols, jac_shape, s=3)
+    sm_high = SparseMatrixDEIM.from_snapshots(jac_snaps, nz_rows, nz_cols, jac_shape, s=12)
+
+    hr_low = SymDEIMHyperReducedOperator(basis=rb, f_deim=f_deim, smdeim=sm_low, operator=op)
+    hr_high = SymDEIMHyperReducedOperator(basis=rb, f_deim=f_deim, smdeim=sm_high, operator=op)
+
+    assert hr_high.source.dim == r
+    assert hr_high.range.dim == r
+    assert dict(hr_high.parameters) == {"mu": 1}
+    assert hr_high.V_f_stencil.shape == (len(hr_high.f_stencil), r)
+    assert hr_high.V_jac_stencil.shape == (len(hr_high.jac_stencil), r)
+    assert hr_high.projected_f_basis.shape == (r, f_deim.ell)
+    assert hr_high.projected_jac_basis.shape == (12, r, r)
+    assert len(hr_high.f_stencil) <= 3 * f_deim.ell
+    assert len(hr_high.jac_stencil) < n
+
+    # Exact equivalence against dense n-dimensional lifting for apply() and jacobian()
+    rng = np.random.default_rng(99)
+    u_r_batch = rng.normal(scale=0.5, size=(r, 3))
+    u_r_va = hr_high.source.make_array(u_r_batch)
+    mu_test = op.parameters.parse(3.5)
+
+    assert len(hr_high.apply(hr_high.source.zeros(0), mu=mu_test)) == 0
+    out_hr = hr_high.apply(u_r_va, mu=mu_test).to_numpy()
+    for col in range(3):
+        u_full = v_mat @ u_r_batch[:, col]
+        out_ref = v_mat.T @ f_deim.reconstruct(eval_f_ref(u_full, 3.5))
+        assert np.allclose(out_hr[:, col], out_ref, atol=1e-12, rtol=1e-12)
+        assert np.linalg.norm(out_hr[:, col] - out_ref) / np.linalg.norm(out_ref) < 1e-14
+
+    eval_j_ref = sm_high.compile(nz_exprs, state_vars=op.state_vars, parameters=op._param_syms)
+    j_hr = hr_high.jacobian(u_r_va[0], mu=mu_test)
+    assert isinstance(j_hr, NumpyMatrixOperator)
+    j_ref = v_mat.T @ sm_high.reconstruct(eval_j_ref(v_mat @ u_r_batch[:, 0], 3.5)) @ v_mat
+    assert np.allclose(j_hr.matrix, j_ref, atol=1e-12, rtol=1e-12)
+    assert np.linalg.norm(j_hr.matrix - j_ref) / np.linalg.norm(j_ref) < 1e-14
+
+    # pyMOR ImmutableObject.with_ preserves behavior cleanly
+    hr_renamed = hr_high.with_(name="smdeim_rom_renamed")
+    assert hr_renamed.name == "smdeim_rom_renamed"
+    assert np.allclose(hr_renamed.apply(u_r_va[0], mu=mu_test).to_numpy(), out_hr[:, :1], atol=1e-14)
+
+    # Native pyMOR NewtonSolver on SymDEIMHyperReducedOperator
+    solver = NewtonSolver(rtol=1e-12, atol=1e-12, relax=1.0, return_residuals=True)
+    u_fom = solver.solve(op, rhs_vec, mu=mu_test)
+    rhs_red = hr_high.range.make_array(rb.inner(rhs_vec))
+
+    rom_low = StationaryModel(hr_low, VectorOperator(rhs_red))
+    u_rom_low, info_low = solver.solve(
+        rom_low.operator, rom_low.rhs.as_vector(), mu=mu_test, return_info=True
+    )
+    rom_high = StationaryModel(hr_high, VectorOperator(rhs_red))
+    u_rom_high, info_high = solver.solve(
+        rom_high.operator, rom_high.rhs.as_vector(), mu=mu_test, return_info=True
+    )
+
+    res_low = info_low["residual_norms"][0]
+    res_high = info_high["residual_norms"][0]
+    assert res_low[-1] < 1e-10
+    assert res_high[-1] < 1e-10
+    assert len(res_high) < len(res_low)
+
+    u_high_full = rb.lincomb(u_rom_high.to_numpy()[:, 0])
+    assert ((u_fom - u_high_full).norm() / u_fom.norm())[0] < 1e-5
+    assert ((u_rom_high - u_rom_low).norm() / u_rom_high.norm())[0] < 1e-10
+
+    # Quadratic convergence check in active asymptotic regime for s=12
+    quad_ratios = [
+        res_high[k + 1] / (res_high[k] ** 2)
+        for k in range(1, len(res_high) - 1)
+        if res_high[k] > 1e-5 and res_high[k + 1] > 1e-11
+    ]
+    assert len(quad_ratios) >= 2
+    assert all(ratio < 1.0 for ratio in quad_ratios)
+
+
+def test_symdeim_hyper_reduced_direct_expr_and_empty_stencil() -> None:
+    """Verify construction without SymDEIMOperator, Petrov-Galerkin bases, and empty stencils."""
+    n = 6
+    u_syms = sp.symbols(f"u_:{n}")
+    mu_sym = sp.Symbol("mu")
+    # Constant-Jacobian linear + parameter-only operator -> empty jac_stencil
+    expr = [mu_sym * sp.Integer(i + 1) + 2 * u_syms[i] for i in range(n)]
+    nz_rows = np.arange(n, dtype=np.intp)
+    nz_cols = np.arange(n, dtype=np.intp)
+
+    f_basis = np.eye(n, 3)
+    f_deim = SymDEIM(f_basis, method="qdeim")
+    j_snaps = np.column_stack([2.0 * np.ones(n), 2.0 * np.ones(n)])
+    smdeim = SparseMatrixDEIM.from_snapshots(j_snaps, nz_rows, nz_cols, (n, n), s=1)
+
+    rng = np.random.default_rng(5)
+    v_l, _ = np.linalg.qr(rng.normal(size=(n, 3)))
+    v_r, _ = np.linalg.qr(rng.normal(size=(n, 4)))
+
+    hr_pg = SymDEIMHyperReducedOperator(
+        basis=v_r,
+        left_basis=v_l,
+        f_deim=f_deim,
+        smdeim=smdeim,
+        expr=expr,
+        state_vars=u_syms,
+        parameter_symbols={"mu": mu_sym},
+    )
+    assert hr_pg.source.dim == 4
+    assert hr_pg.range.dim == 3
+    assert len(hr_pg.jac_stencil) == 0
+
+    mu = hr_pg.parameters.parse(2.0)
+    u_batch = hr_pg.source.make_array(rng.normal(size=(4, 2)))
+    out_batch = hr_pg.apply(u_batch, mu=mu).to_numpy()
+    assert out_batch.shape == (3, 2)
+    j_pg = hr_pg.jacobian(u_batch[0], mu=mu).matrix
+    assert np.allclose(j_pg, 2.0 * (v_l.T @ v_r), atol=1e-13)
+
+    # Empty state dependency (constant wrt u) with batch > 1
+    expr_const = [mu_sym * sp.Integer(i + 1) for i in range(n)]
+    hr_const = SymDEIMHyperReducedOperator(
+        basis=v_r,
+        left_basis=v_l,
+        f_deim=f_deim,
+        smdeim=smdeim,
+        expr=expr_const,
+        state_vars=u_syms,
+        parameter_symbols={"mu": mu_sym},
+    )
+    assert len(hr_const.f_stencil) == 0
+    out_const = hr_const.apply(u_batch, mu=mu).to_numpy()
+    assert out_const.shape == (3, 2)
+    assert np.allclose(out_const[:, 0], out_const[:, 1], atol=1e-14)
+
+
+def test_symdeim_hyper_reduced_strict_online_separation_and_numba(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify online apply/jacobian never touch n-dim projectors and support Numba backend."""
+    numba = pytest.importorskip("numba")
+    assert numba is not None
+
+    n = 24
+    op, _ = _build_coupled_nonlinear_operator(n=n)
+    x_grid = np.linspace(1.0 / (n + 1), 1.0 - 1.0 / (n + 1), n)
+    rhs_vec = op.range.make_array((8.0 * np.sin(np.pi * x_grid)).reshape(-1, 1))
+    solver = NewtonSolver(rtol=1e-11, atol=1e-11, relax=1.0, return_stages=True)
+
+    sol_snaps = op.source.empty()
+    eval_snaps = op.range.empty()
+    jac_snaps = []
+    nz_rows, nz_cols, _, jac_shape = symbolic_sparse_jacobian(list(op.expr), op.state_vars)
+    for mval in np.linspace(1.0, 5.0, 6):
+        mu_m = op.parameters.parse(float(mval))
+        u_m, info_m = solver.solve(op, rhs_vec, mu=mu_m, return_info=True)
+        sol_snaps.append(u_m)
+        for u_st in info_m["stages"]:
+            eval_snaps.append(op.apply(u_st, mu=mu_m))
+            jac_snaps.append(op.jacobian(u_st, mu=mu_m).matrix)
+
+    rb, _ = pod(sol_snaps, modes=4, rtol=1e-12)
+    _, cb, _ = qdeim(eval_snaps, modes=10, rtol=1e-12)
+    f_deim = SymDEIM(cb.to_numpy(), method="qdeim")
+    smdeim = SparseMatrixDEIM.from_snapshots(jac_snaps, nz_rows, nz_cols, jac_shape, tol=1e-10)
+
+    hr_np = SymDEIMHyperReducedOperator(basis=rb, f_deim=f_deim, smdeim=smdeim, operator=op, backend="numpy")
+    hr_nb = SymDEIMHyperReducedOperator(basis=rb, f_deim=f_deim, smdeim=smdeim, operator=op, backend="numba")
+
+    rng = np.random.default_rng(3)
+    u_r = hr_np.source.make_array(rng.normal(scale=0.3, size=(len(rb), 2)))
+    mu = op.parameters.parse(2.5)
+    ref_apply = hr_np.apply(u_r, mu=mu).to_numpy()
+    ref_jac = hr_np.jacobian(u_r[0], mu=mu).matrix
+
+    # Poison n-dimensional / nnz-dimensional arrays and full-order operator to verify zero online lifting
+    monkeypatch.setattr(f_deim, "projector", None)
+    monkeypatch.setattr(f_deim, "basis", None)
+    monkeypatch.setattr(smdeim, "projector", None)
+    monkeypatch.setattr(smdeim, "basis", None)
+    monkeypatch.setattr(op, "_eval_f", lambda *a, **kw: pytest.fail("FOM eval_f must not be called online"))
+    monkeypatch.setattr(op, "_eval_jac_nz", lambda *a, **kw: pytest.fail("FOM eval_jac must not be called online"))
+
+    assert np.allclose(hr_nb.apply(u_r, mu=mu).to_numpy(), ref_apply, atol=1e-13, rtol=1e-13)
+    assert np.allclose(hr_nb.jacobian(u_r[0], mu=mu).matrix, ref_jac, atol=1e-13, rtol=1e-13)

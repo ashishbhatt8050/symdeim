@@ -23,12 +23,12 @@ def f_numerical(xy: np.ndarray, mu1: float, mu2: float) -> np.ndarray:
     return 1.0 / np.sqrt((xy[:, 0] - mu1) ** 2 + (xy[:, 1] - mu2) ** 2 + 0.1**2)
 
 
-def df_dmu_analytic(xy: np.ndarray, mu1: float, mu2: float) -> np.ndarray:
-    """Analytic Jacobian df/d(mu1, mu2) of shape (m, 2)."""
+def df_dxy_analytic(xy: np.ndarray, mu1: float, mu2: float) -> np.ndarray:
+    """Analytic spatial Jacobian df/d(x, y) of shape (m, 2)."""
     dx = xy[:, 0] - mu1
     dy = xy[:, 1] - mu2
     denom3 = (dx**2 + dy**2 + 0.1**2) ** 1.5
-    return np.column_stack([dx / denom3, dy / denom3])
+    return np.column_stack([-dx / denom3, -dy / denom3])
 
 
 def run_benchmark(
@@ -75,6 +75,7 @@ def run_benchmark(
             expr=f_expr,
             spatial_coords=[x_sym, y_sym],
             parameters=[mu1_sym, mu2_sym],
+            wrt=[x_sym, y_sym],
             compute_jacobian=True,
             backend="numpy",
         )
@@ -101,22 +102,24 @@ def run_benchmark(
         print(f"{label:<10} {'A (SymDEIM)':<22} {np.mean(err_a):.2e} ± {np.std(err_a):.1e}          {np.mean(time_a):.3f} ± {np.std(time_a):.3f}")
         print(f"{label:<10} {'B (Numerical)':<22} {np.mean(err_b):.2e} ± {np.std(err_b):.1e}          {np.mean(time_b):.3f} ± {np.std(time_b):.3f}")
 
-    # Automated Jacobian accuracy comparison (Section 3.4)
+    # Automated spatial Jacobian df/d(x, y) accuracy comparison
     assert qdeim_eval_f is not None and qdeim_eval_jac is not None and qdeim_obj is not None
     coords_sel = coords[qdeim_obj.indices]
     h = 1e-6
+    dx_shift = np.array([h, 0.0])
+    dy_shift = np.array([0.0, h])
     fwd_errs, cen_errs, sym_errs = [], [], []
     for m1, m2 in mu_tests:
         m1f, m2f = float(m1), float(m2)
-        j_true = df_dmu_analytic(coords_sel, m1f, m2f)
+        j_true = df_dxy_analytic(coords_sel, m1f, m2f)
         f0 = f_numerical(coords_sel, m1f, m2f)
         j_fwd = np.column_stack([
-            (f_numerical(coords_sel, m1f + h, m2f) - f0) / h,
-            (f_numerical(coords_sel, m1f, m2f + h) - f0) / h,
+            (f_numerical(coords_sel + dx_shift, m1f, m2f) - f0) / h,
+            (f_numerical(coords_sel + dy_shift, m1f, m2f) - f0) / h,
         ])
         j_cen = np.column_stack([
-            (f_numerical(coords_sel, m1f + h, m2f) - f_numerical(coords_sel, m1f - h, m2f)) / (2.0 * h),
-            (f_numerical(coords_sel, m1f, m2f + h) - f_numerical(coords_sel, m1f, m2f - h)) / (2.0 * h),
+            (f_numerical(coords_sel + dx_shift, m1f, m2f) - f_numerical(coords_sel - dx_shift, m1f, m2f)) / (2.0 * h),
+            (f_numerical(coords_sel + dy_shift, m1f, m2f) - f_numerical(coords_sel - dy_shift, m1f, m2f)) / (2.0 * h),
         ])
         j_sym = qdeim_eval_jac(m1f, m2f)
         norm_true = np.linalg.norm(j_true)
@@ -124,7 +127,7 @@ def run_benchmark(
         cen_errs.append(np.linalg.norm(j_cen - j_true) / norm_true)
         sym_errs.append(np.linalg.norm(j_sym - j_true) / norm_true)
 
-    print("\nJacobian Verification vs Analytic Truth (QDEIM rows, 225 test runs):")
+    print(f"\nSpatial Jacobian df/d(x, y) Verification vs Analytic Truth (QDEIM rows, {n_test} test runs):")
     print(f"  Forward FD (h={h:.0e}) : {np.mean(fwd_errs):.2e}")
     print(f"  Central FD (h={h:.0e}) : {np.mean(cen_errs):.2e}")
     print(f"  SymDEIM Symbolic      : {np.mean(sym_errs):.2e}")

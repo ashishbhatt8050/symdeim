@@ -9,7 +9,9 @@ import scipy.sparse as sps
 import sympy as sp
 
 from .codegen import compile_expression
+from .core import SymDEIM
 from .diff import symbolic_sparse_jacobian
+from .mdeim import SparseMatrixDEIM, _as_basis_matrix
 from .symbolic import as_expression_list, discover_stencil, normalize_symbols
 
 try:
@@ -53,6 +55,46 @@ def _normalize_parameter_spec(
 
 
 if HAS_PYMOR:
+
+    def _extract_param_scalars(
+        parameters_obj: Parameters,
+        param_map: dict[str, tuple[sp.Basic, ...]],
+        mu: Any,
+    ) -> list[float]:
+        if not parameters_obj:
+            parameters_obj.assert_compatible(mu)
+            return []
+        if mu is not None and not isinstance(mu, Mu):
+            mu = parameters_obj.parse(mu)
+        parameters_obj.assert_compatible(mu)
+        scalars: list[float] = []
+        for p_name, syms in param_map.items():
+            val = np.asarray(mu[p_name], dtype=float).ravel()
+            for idx in range(len(syms)):
+                scalars.append(float(val[idx]))
+        return scalars
+
+    def _normalize_state_symbols(state_vars: Any, owner_name: str) -> tuple[sp.Basic, ...]:
+        """Validate explicit state variable sequence for pyMOR operators."""
+        if isinstance(state_vars, sp.IndexedBase):
+            raise TypeError(
+                f"Pass an explicit sequence of state symbols (e.g. sp.symbols('u_:n') "
+                f"or [u[i] for i in range(n)]) to {owner_name}."
+            )
+        return normalize_symbols(state_vars)
+
+    def _align_sparse_jacobian_exprs(
+        expr_list: list[sp.Expr],
+        state_tuple: tuple[sp.Basic, ...],
+        nz_rows: np.ndarray,
+        nz_cols: np.ndarray,
+    ) -> list[sp.Expr]:
+        """Extract sparse Jacobian expressions ordered along ``(nz_rows, nz_cols)``."""
+        rows, cols, derivs, _ = symbolic_sparse_jacobian(expr_list, state_tuple)
+        if np.array_equal(rows, nz_rows) and np.array_equal(cols, nz_cols):
+            return derivs
+        expr_map = {(int(r), int(c)): d for r, c, d in zip(rows, cols, derivs)}
+        return [expr_map.get((int(r), int(c)), sp.Integer(0)) for r, c in zip(nz_rows, nz_cols)]
 
     class _RestrictableMatrixOperator(NumpyMatrixOperator):
         """NumpyMatrixOperator supporting row restriction for EmpiricalInterpolatedOperator."""
@@ -122,12 +164,7 @@ if HAS_PYMOR:
                 )
 
             expr_list = as_expression_list(expr)
-            if isinstance(state_vars, sp.IndexedBase):
-                raise TypeError(
-                    "Pass an explicit sequence of state symbols (e.g. sp.symbols('u_:n') "
-                    "or [u[i] for i in range(n)]) to SymDEIMOperator."
-                )
-            state_tuple = normalize_symbols(state_vars)
+            state_tuple = _normalize_state_symbols(state_vars, "SymDEIMOperator")
             param_map, param_syms = _normalize_parameter_spec(parameter_symbols)
 
             expr = tuple(expr_list)
@@ -154,6 +191,7 @@ if HAS_PYMOR:
             )
             self._jac_rows = jac_rows
             self._jac_cols = jac_cols
+            self._jac_exprs = tuple(jac_exprs)
             self._jac_shape = jac_shape
 
             if sparse_jacobian is None:
@@ -176,18 +214,7 @@ if HAS_PYMOR:
                 self._eval_jac_nz = None
 
         def _extract_param_scalars(self, mu: Any) -> list[float]:
-            if not self.parameters:
-                self.parameters.assert_compatible(mu)
-                return []
-            if mu is not None and not isinstance(mu, Mu):
-                mu = self.parameters.parse(mu)
-            self.parameters.assert_compatible(mu)
-            scalars: list[float] = []
-            for p_name, syms in self._param_map.items():
-                val = np.asarray(mu[p_name], dtype=float).ravel()
-                for idx in range(len(syms)):
-                    scalars.append(float(val[idx]))
-            return scalars
+            return _extract_param_scalars(self.parameters, self._param_map, mu)
 
         def apply(self, U, mu=None):
             assert U in self.source
@@ -260,13 +287,223 @@ if HAS_PYMOR:
                 name=f"{self.name}_jacobian",
             )
 
+    class SymDEIMHyperReducedOperator(Operator):
+        """Reduced pyMOR ``Operator`` combining vector SymDEIM residuals with SMDEIM Jacobians.
+
+        Strictly separates offline precomputation from online evaluation so neither
+        ``apply`` nor ``jacobian`` touches ``n``-dimensional arrays:
+
+        * ``apply(U_r, mu)`` lifts only ``f_stencil`` states (``V_f_stencil @ u_r``),
+          evaluates the ``ell_f`` compiled vector-DEIM entries, and multiplies by
+          ``M_f_hat = V_L^T U_f (E_f^T U_f)^{-1}``.
+        * ``jacobian(U_r, mu)`` lifts only ``jac_stencil`` states (``V_jac_stencil @ u_r``),
+          evaluates the ``s`` compiled SMDEIM Jacobian entries, contracts
+          ``sum_{j=1}^s c_j J_hat_j`` via ``smdeim.reconstruct_reduced``, and
+          returns ``NumpyMatrixOperator(J_red)``.
+        """
+
+        linear = False
+        _parameters_varargs_warning = False
+
+        def __init__(
+            self,
+            basis: Any,
+            f_deim: SymDEIM,
+            smdeim: SparseMatrixDEIM,
+            *,
+            operator: SymDEIMOperator | None = None,
+            expr: Any = None,
+            state_vars: Any = None,
+            parameter_symbols: Any = None,
+            nz_exprs: Sequence[Any] | None = None,
+            left_basis: Any | None = None,
+            eval_f: Any = None,
+            eval_jac: Any = None,
+            backend: str | None = None,
+            cse: bool | None = None,
+            solver: Any = None,
+            name: str | None = None,
+            **kwargs: Any,
+        ) -> None:
+            if parameter_symbols is None and "parameters" in kwargs:
+                parameter_symbols = kwargs.pop("parameters")
+            if kwargs:
+                raise TypeError(
+                    f"SymDEIMHyperReducedOperator.__init__() got unexpected keyword "
+                    f"argument(s): {', '.join(kwargs)}"
+                )
+            if not isinstance(f_deim, SymDEIM):
+                raise TypeError(f"Expected `f_deim` to be a SymDEIM instance, got {type(f_deim).__name__}.")
+            if not isinstance(smdeim, SparseMatrixDEIM):
+                raise TypeError(
+                    f"Expected `smdeim` to be a SparseMatrixDEIM instance, got {type(smdeim).__name__}."
+                )
+
+            v_r = _as_basis_matrix(basis, name="basis")
+            v_l = v_r if left_basis is None else _as_basis_matrix(left_basis, name="left_basis")
+            if f_deim.n != v_l.shape[0]:
+                raise ValueError(
+                    f"Vector DEIM dimension ({f_deim.n}) does not match left basis rows ({v_l.shape[0]})."
+                )
+            if smdeim.shape != (v_l.shape[0], v_r.shape[0]):
+                raise ValueError(
+                    f"SMDEIM shape {smdeim.shape} does not match basis shapes "
+                    f"({v_l.shape[0]}, {v_r.shape[0]})."
+                )
+
+            if operator is not None:
+                if not isinstance(operator, SymDEIMOperator):
+                    raise TypeError(
+                        f"Expected `operator` to be a SymDEIMOperator, got {type(operator).__name__}."
+                    )
+                eff_backend = operator.backend if backend is None else backend
+                eff_cse = operator.cse if cse is None else cse
+                resolved_expr = list(operator.expr) if expr is None else as_expression_list(expr)
+                resolved_state_vars = (
+                    operator.state_vars
+                    if state_vars is None
+                    else _normalize_state_symbols(state_vars, "SymDEIMHyperReducedOperator")
+                )
+                param_map, param_syms = (
+                    (operator._param_map, operator._param_syms)
+                    if parameter_symbols is None
+                    else _normalize_parameter_spec(parameter_symbols)
+                )
+                if name is None:
+                    name = f"{operator.name}_hyperreduced"
+            else:
+                eff_backend = "numpy" if backend is None else backend
+                eff_cse = True if cse is None else cse
+                param_map, param_syms = _normalize_parameter_spec(parameter_symbols)
+                if (eval_f is None or (eval_jac is None and nz_exprs is None)) and (
+                    expr is None or state_vars is None
+                ):
+                    raise ValueError(
+                        "Provide either `operator`, both `expr` and `state_vars`, "
+                        "or precompiled `eval_f` and `eval_jac`."
+                    )
+                resolved_expr = [] if expr is None else as_expression_list(expr)
+                resolved_state_vars = (
+                    ()
+                    if state_vars is None
+                    else _normalize_state_symbols(state_vars, "SymDEIMHyperReducedOperator")
+                )
+
+            if nz_exprs is not None:
+                resolved_nz_exprs = as_expression_list(list(nz_exprs))
+            elif eval_jac is not None:
+                resolved_nz_exprs = []
+            elif (
+                operator is not None
+                and hasattr(operator, "_jac_exprs")
+                and np.array_equal(operator._jac_rows, smdeim.nz_rows)
+                and np.array_equal(operator._jac_cols, smdeim.nz_cols)
+            ):
+                resolved_nz_exprs = list(operator._jac_exprs)
+            else:
+                resolved_nz_exprs = _align_sparse_jacobian_exprs(
+                    resolved_expr, resolved_state_vars, smdeim.nz_rows, smdeim.nz_cols
+                )
+
+            self.__auto_init(locals())
+            self._param_map = param_map
+            self._param_syms = param_syms
+            self.source = NumpyVectorSpace(v_r.shape[1])
+            self.range = NumpyVectorSpace(v_l.shape[1])
+            self.parameters_own = Parameters({k: len(v) for k, v in param_map.items()})
+
+            if eval_f is None:
+                self._eval_f = f_deim.compile(
+                    resolved_expr,
+                    state_vars=resolved_state_vars,
+                    parameters=param_syms,
+                    backend=eff_backend,
+                    cse=eff_cse,
+                )
+            else:
+                if f_deim.source_dofs is None:
+                    raise ValueError(
+                        "Precompiled `eval_f` requires `f_deim.source_dofs` to be populated."
+                    )
+                self._eval_f = eval_f
+
+            if eval_jac is None:
+                if len(resolved_state_vars) == 0 and operator is None and state_vars is None:
+                    raise ValueError(
+                        "Compiling SMDEIM Jacobian requires `state_vars` (or `operator`)."
+                    )
+                self._eval_jac = smdeim.compile(
+                    resolved_nz_exprs,
+                    state_vars=resolved_state_vars,
+                    parameters=param_syms,
+                    backend=eff_backend,
+                    cse=eff_cse,
+                )
+            else:
+                if smdeim.source_dofs is None:
+                    raise ValueError(
+                        "Precompiled `eval_jac` requires `smdeim.source_dofs` to be populated."
+                    )
+                self._eval_jac = eval_jac
+
+            self.f_stencil = np.asarray(f_deim.source_dofs, dtype=np.intp).copy()
+            self.jac_stencil = np.asarray(smdeim.source_dofs, dtype=np.intp).copy()
+            self.V_f_stencil = np.ascontiguousarray(v_r[self.f_stencil, :])
+            self.V_jac_stencil = np.ascontiguousarray(v_r[self.jac_stencil, :])
+            self.projected_f_basis = np.ascontiguousarray(v_l.T @ f_deim.projector)
+            self.projected_jac_basis = np.ascontiguousarray(smdeim.project_basis(v_l, v_r))
+
+        def apply(self, U, mu=None):
+            """Evaluate reduced vector-DEIM residual using only ``f_stencil`` states."""
+            assert U in self.source
+            param_vals = _extract_param_scalars(self.parameters, self._param_map, mu)
+            if len(U) == 0:
+                return self.range.zeros(0)
+
+            u_np = U.to_numpy()
+            if len(U) == 1:
+                u_loc = self.V_f_stencil @ u_np[:, 0]
+                f_sel = self._eval_f(u_loc, *param_vals)
+                out = (self.projected_f_basis @ f_sel).reshape(self.range.dim, 1)
+            else:
+                u_loc = self.V_f_stencil @ u_np
+                f_sel = self._eval_f(u_loc, *param_vals)
+                if f_sel.ndim == 1:
+                    out = np.broadcast_to(
+                        (self.projected_f_basis @ f_sel)[:, None],
+                        (self.range.dim, len(U)),
+                    ).copy()
+                else:
+                    out = self.projected_f_basis @ f_sel
+            return self.range.make_array(out)
+
+        def jacobian(self, U, mu=None):
+            """Assemble reduced SMDEIM Jacobian using only ``jac_stencil`` states."""
+            assert U in self.source
+            assert len(U) == 1
+            param_vals = _extract_param_scalars(self.parameters, self._param_map, mu)
+            u_loc = self.V_jac_stencil @ U.to_numpy()[:, 0]
+            coeffs = self._eval_jac(u_loc, *param_vals)
+            j_red = self.smdeim.reconstruct_reduced(coeffs, self.projected_jac_basis)
+            return NumpyMatrixOperator(
+                j_red,
+                solver=self._jacobian_solver,
+                name=f"{self.name}_jacobian",
+            )
+
 else:  # pragma: no cover - executed only when pyMOR is not installed
 
-    class SymDEIMOperator:
+    class _MissingPyMORPlaceholder:
         """Placeholder raising a clear ImportError when optional `pymor` is absent."""
 
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             raise ImportError(
-                "SymDEIMOperator requires the optional 'pymor' package. "
+                f"{type(self).__name__} requires the optional 'pymor' package. "
                 "Install it with `pip install symdeim[pymor]`."
             ) from _PYMOR_IMPORT_ERROR
+
+    class SymDEIMOperator(_MissingPyMORPlaceholder):
+        """Placeholder raising a clear ImportError when optional `pymor` is absent."""
+
+    class SymDEIMHyperReducedOperator(_MissingPyMORPlaceholder):
+        """Placeholder raising a clear ImportError when optional `pymor` is absent."""

@@ -1,8 +1,10 @@
-"""5D parameterized benchmark reproducing Section 3.3 of the SymDEIM manuscript.
+"""5D parameterized benchmark reproducing Section 3.1 of the SymDEIM manuscript.
 
 Evaluates:
     f(x, mu) = 1 / sqrt(||x - mu||_2^2 + 0.1^2)
-on [0.1, 0.9]^5 (Cartesian grid with 10^5 points) across QDEIM basis sizes
+on [0.1, 0.9]^5 (Cartesian grid with 10^5 points) using a 60:40 split of
+100 * d = 500 uniformly random parameter samples in [-1, -0.01]^5
+(n_train = 300 snapshots, n_test = 200 unseen test runs) across QDEIM basis sizes
 ell in {5, 10, 15, 20, 25}.
 """
 
@@ -28,8 +30,8 @@ def run_benchmark(
     dim: int = 5,
     nx: int = 10,
     ell_values: tuple[int, ...] = (5, 10, 15, 20, 25),
-    n_snapshots: int = 100,
-    n_test: int = 225,
+    samples_per_dim: int = 100,
+    train_fraction: float = 0.6,
     plot: bool = False,
     save_dir: str | None = None,
 ) -> None:
@@ -39,18 +41,22 @@ def run_benchmark(
     coords = np.column_stack([m.ravel() for m in mesh])
     n = coords.shape[0]
 
-    mu_train = rng.uniform(-1.0, -0.01, size=(n_snapshots, dim))
+    n_samples = samples_per_dim * dim
+    n_train = int(round(train_fraction * n_samples))
+    n_test = n_samples - n_train
+    mu_all = rng.uniform(-1.0, -0.01, size=(n_samples, dim))
+    mu_train = mu_all[:n_train]
+    mu_tests = mu_all[n_train:]
     snapshots = np.column_stack([f_numerical(coords, m) for m in mu_train])
 
     u_full, _, _ = np.linalg.svd(snapshots, full_matrices=False)
-    mu_tests = rng.uniform(-1.0, -0.01, size=(n_test, dim))
     f_truth = [f_numerical(coords, m) for m in mu_tests]
 
     x_syms = sp.symbols(f"x_:{dim}")
     mu_syms = sp.symbols(f"mu_:{dim}")
     f_expr = 1 / sp.sqrt(sum((x_syms[k] - mu_syms[k]) ** 2 for k in range(dim)) + sp.Float(0.1) ** 2)
 
-    print(f"5D Benchmark: dim={dim}, n={n}, n_train={n_snapshots}, n_test={n_test}")
+    print(f"5D Benchmark: dim={dim}, n={n}, n_train={n_train}, n_test={n_test}")
     print("-" * 78)
     print(f"{'ell':<6} {'Method':<20} {'Rel. L2 Error (mean ± std)':<30} {'Time (ms)'}")
     print("-" * 78)

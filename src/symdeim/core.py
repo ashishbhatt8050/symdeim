@@ -11,11 +11,42 @@ from .codegen import compile_expression
 from .diff import symbolic_hessian, symbolic_jacobian
 from .selection import interpolation_matrix, select_indices, selection_matrix
 from .symbolic import (
+    _coord_substitutions,
     as_expression_list,
     discover_stencil,
     normalize_symbols,
     restrict_expression,
 )
+
+
+def _instantiate_scalar_jacobian(
+    scalar_expr: sp.Expr,
+    diff_vars: tuple[sp.Basic, ...],
+    subs_list: list[dict[sp.Basic, Any]],
+    *,
+    simplify: bool,
+) -> sp.Matrix:
+    """Differentiate a scalar template wrt ``diff_vars`` before row substitution."""
+    if not diff_vars:
+        return sp.zeros(len(subs_list), 0)
+    scalar_jac = symbolic_jacobian(scalar_expr, diff_vars, simplify=simplify)
+    entries = list(scalar_jac)
+    return sp.Matrix([[e.subs(s) if s else e for e in entries] for s in subs_list])
+
+
+def _instantiate_scalar_hessian(
+    scalar_expr: sp.Expr,
+    diff_vars: tuple[sp.Basic, ...],
+    subs_list: list[dict[sp.Basic, Any]],
+    *,
+    simplify: bool,
+) -> list[sp.Matrix]:
+    """Differentiate a scalar template twice wrt ``diff_vars`` before row substitution."""
+    if not diff_vars:
+        return [sp.zeros(0, 0) for _ in subs_list]
+    scalar_hess = symbolic_hessian(scalar_expr, diff_vars, simplify=simplify)
+    assert isinstance(scalar_hess, sp.Matrix)
+    return [scalar_hess.subs(s) if s else scalar_hess.copy() for s in subs_list]
 
 
 class SymDEIM:
@@ -81,14 +112,11 @@ class SymDEIM:
     ) -> Any:
         """Compile a scalar template when spatial coordinates are supplied at runtime."""
         spatial_bases = [sp.IndexedBase(f"_sym_coord_{k}") for k in range(len(coord_syms))]
-        row_exprs = sp.Matrix(
-            [
-                scalar_expr.subs(
-                    {sym: spatial_bases[k][r] for k, sym in enumerate(coord_syms)}
-                )
-                for r in range(self.ell)
-            ]
-        )
+        subs_list = [
+            {sym: spatial_bases[k][r] for k, sym in enumerate(coord_syms)}
+            for r in range(self.ell)
+        ]
+        row_exprs = sp.Matrix([scalar_expr.subs(s) for s in subs_list])
         self.restricted_expr = row_exprs
 
         arg_groups: list[Any] = []
@@ -128,7 +156,10 @@ class SymDEIM:
         outputs: list[Callable[..., np.ndarray]] = [eval_f]
 
         if compute_jacobian:
-            jac_expr = symbolic_jacobian(row_exprs, wrt_syms, simplify=simplify)
+            # Differentiate scalar_expr before spatial substitution so wrt=spatial_coords works.
+            jac_expr = _instantiate_scalar_jacobian(
+                scalar_expr, wrt_syms, subs_list, simplify=simplify
+            )
             self.restricted_jacobian_expr = jac_expr
             raw_jac = compile_expression(
                 jac_expr,
@@ -144,7 +175,9 @@ class SymDEIM:
             outputs.append(eval_jac)
 
         if compute_hessian:
-            hess_expr = symbolic_hessian(row_exprs, wrt_syms, simplify=simplify)
+            hess_expr = _instantiate_scalar_hessian(
+                scalar_expr, wrt_syms, subs_list, simplify=simplify
+            )
             self.restricted_hessian_expr = hess_expr
             k_wrt = len(wrt_syms)
             raw_hess = compile_expression(
@@ -221,13 +254,15 @@ class SymDEIM:
         coords_eff = self.coords if coords is None else np.asarray(coords, dtype=float)
 
         is_vector = isinstance(expr, (sp.MatrixBase, list, tuple, np.ndarray))
+        scalar_expr: sp.Expr | None = None
+        coord_subs: list[dict[sp.Basic, Any]] | None = None
+        if wrt is None:
+            wrt_syms = state_syms if state_syms else param_syms
+        else:
+            wrt_syms = normalize_symbols(wrt)
+
         if not is_vector:
             scalar_expr = sp.sympify(expr)
-            if wrt is None:
-                wrt_syms = state_syms if state_syms else param_syms
-            else:
-                wrt_syms = normalize_symbols(wrt)
-
             if (compute_jacobian or compute_hessian) and not wrt_syms:
                 raise ValueError(
                     "Cannot differentiate without `wrt`, `state_vars`, or `parameters`."
@@ -247,15 +282,14 @@ class SymDEIM:
                     simplify=simplify,
                 )
 
-            restricted_expr = restrict_expression(
-                scalar_expr, self.indices, spatial_coords=coord_syms, coords=coords_eff
+            coord_subs = _coord_substitutions(
+                self.indices, spatial_coords=coord_syms, coords=coords_eff
+            )
+            restricted_expr = sp.Matrix(
+                [scalar_expr.subs(s) if s else scalar_expr for s in coord_subs]
             )
         else:
             restricted_expr = restrict_expression(as_expression_list(expr), self.indices)
-            if wrt is None:
-                wrt_syms = state_syms if state_syms else param_syms
-            else:
-                wrt_syms = normalize_symbols(wrt)
 
         self.restricted_expr = restricted_expr
 
@@ -319,7 +353,13 @@ class SymDEIM:
                     "Cannot compute Jacobian without `wrt`, `state_vars`, or `parameters`."
                 )
             diff_vars = active_state_vars if diff_is_state else wrt_syms
-            jac_expr = symbolic_jacobian(restricted_expr, diff_vars, simplify=simplify)
+            if scalar_expr is not None and coord_subs is not None:
+                # Differentiate before substituting coords[indices] so wrt=spatial_coords works.
+                jac_expr = _instantiate_scalar_jacobian(
+                    scalar_expr, diff_vars, coord_subs, simplify=simplify
+                )
+            else:
+                jac_expr = symbolic_jacobian(restricted_expr, diff_vars, simplify=simplify)
             self.restricted_jacobian_expr = jac_expr
             raw_jac = compile_expression(
                 jac_expr,
@@ -352,7 +392,12 @@ class SymDEIM:
                     "Cannot compute Hessian without `wrt`, `state_vars`, or `parameters`."
                 )
             diff_vars = active_state_vars if diff_is_state else wrt_syms
-            hess_expr = symbolic_hessian(restricted_expr, diff_vars, simplify=simplify)
+            if scalar_expr is not None and coord_subs is not None:
+                hess_expr = _instantiate_scalar_hessian(
+                    scalar_expr, diff_vars, coord_subs, simplify=simplify
+                )
+            else:
+                hess_expr = symbolic_hessian(restricted_expr, diff_vars, simplify=simplify)
             self.restricted_hessian_expr = hess_expr
             k_loc = len(diff_vars)
             raw_hess = compile_expression(

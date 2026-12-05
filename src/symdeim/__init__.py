@@ -4,7 +4,7 @@ from .codegen import apply_cse, compile_expression
 from .core import SymDEIM
 from .diff import symbolic_hessian, symbolic_jacobian, symbolic_sparse_jacobian
 from .mdeim import SparseMatrixDEIM
-from .pymor_adapter import HAS_PYMOR, SymDEIMOperator
+from .pymor_adapter import HAS_PYMOR, SymDEIMHyperReducedOperator, SymDEIMOperator
 from .selection import (
     greedy_deim,
     interpolation_matrix,
@@ -20,6 +20,7 @@ __all__ = [
     "SymDEIM",
     "SparseMatrixDEIM",
     "SymDEIMOperator",
+    "SymDEIMHyperReducedOperator",
     "HAS_PYMOR",
     "__version__",
     "apply_cse",

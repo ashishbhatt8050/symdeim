@@ -1,8 +1,12 @@
 """Sparse Matrix DEIM (SMDEIM) benchmark on a parametric 1D nonlinear PDE Jacobian.
 
-Demonstrates symbolic sparse Jacobian extraction (``symbolic_sparse_jacobian``),
-SMDEIM entry selection (``SparseMatrixDEIM``), automatic ``free_symbols`` stencil
-discovery, and CSE-compiled evaluation across NumPy and Numba backends.
+Reproduces the Section 3.2 SMDEIM scaling study on n = 100 interior grid points
+(full = 10,000, nnz = 298) using a 60:40 split of 100 * d = 100 uniformly random
+parameter samples mu in [0.5, 8.0] (n_train = 60, n_test = 40) across SMDEIM
+basis sizes ell in {5, 10, 15, 20, 25}. Demonstrates symbolic sparse Jacobian
+extraction (``symbolic_sparse_jacobian``), SMDEIM entry selection
+(``SparseMatrixDEIM``), automatic ``free_symbols`` stencil discovery, and
+CSE-compiled evaluation.
 """
 
 from __future__ import annotations
@@ -34,11 +38,11 @@ def _eval_exact_sparse_jacobian(u: np.ndarray, mu: float, h: float, nu: float) -
 
 
 def run_benchmark(
-    n: int = 200,
+    n: int = 100,
     nu: float = 0.25,
-    ell_values: tuple[int, ...] = (2, 4, 6, 8, 10),
-    n_snapshots: int = 30,
-    n_test: int = 225,
+    ell_values: tuple[int, ...] = (5, 10, 15, 20, 25),
+    samples_per_dim: int = 100,
+    train_fraction: float = 0.6,
     plot: bool = False,
     save_dir: str | None = None,
 ) -> None:
@@ -63,10 +67,18 @@ def run_benchmark(
     t_sym = (time.perf_counter() - t0) * 1e3
     nnz = len(nz_exprs)
 
+    dim = 1
+    n_samples = samples_per_dim * dim
+    n_train = int(round(train_fraction * n_samples))
+    n_test = n_samples - n_train
+    mu_all = rng.uniform(0.5, 8.0, size=n_samples)
+    mu_train = mu_all[:n_train]
+    mu_tests = mu_all[n_train:]
+
     # Snapshot matrix of nonzero Jacobian entries over smooth parametric states
     nz_snapshots = []
-    for m_val in np.linspace(0.5, 5.0, n_snapshots):
-        u_snap = np.sin(np.pi * x_grid) * (1.0 + 0.2 * np.cos(m_val * np.pi * x_grid))
+    for m_val in mu_train:
+        u_snap = np.sin(np.pi * x_grid) * (1.0 + 0.2 * np.cos(float(m_val) * np.pi * x_grid))
         j_ref = _eval_exact_sparse_jacobian(u_snap, float(m_val), h, nu)
         nz_snapshots.append(j_ref[nz_rows, nz_cols])
     u_pod, _, _ = np.linalg.svd(np.column_stack(nz_snapshots), full_matrices=False)
@@ -76,13 +88,13 @@ def run_benchmark(
             np.sin(np.pi * x_grid) * (1.0 + 0.2 * np.cos(float(m) * np.pi * x_grid)),
             float(m),
         )
-        for m in rng.uniform(0.5, 5.0, size=n_test)
+        for m in mu_tests
     ]
     j_truth = [_eval_exact_sparse_jacobian(u_t, m_t, h, nu) for u_t, m_t in test_cases]
 
     print(
         f"Sparse Matrix DEIM Benchmark: n={n}, full={n*n}, nnz={nnz} "
-        f"(symbolic sparse diff={t_sym:.1f} ms), n_test={n_test}"
+        f"(symbolic sparse diff={t_sym:.1f} ms), n_train={n_train}, n_test={n_test}"
     )
     print("-" * 78)
     print(f"{'ell':<6} {'Stencil':<10} {'Rel. Frobenius Error (mean ± std)':<35} {'Time (ms)'}")

@@ -56,6 +56,38 @@ def _normalize_coords(coords: Any, n_expected: int | None, n_dims: int) -> np.nd
     return arr
 
 
+def _coord_substitutions(
+    indices: Sequence[int] | np.ndarray,
+    *,
+    spatial_coords: Any = None,
+    coords: Any = None,
+) -> list[dict[sp.Basic, sp.Float]]:
+    """Build per-row coordinate substitution dicts at the selected ``indices``."""
+    idx = np.asarray(indices, dtype=np.intp)
+    if idx.ndim != 1:
+        raise ValueError(f"Expected 1D index array, got shape {idx.shape}.")
+
+    coord_syms = normalize_symbols(spatial_coords)
+    if not coord_syms:
+        return [{} for _ in idx]
+
+    if coords is None:
+        raise ValueError(
+            "Scalar template restriction requires numerical `coords` or runtime spatial arguments."
+        )
+
+    coord_arr = _normalize_coords(coords, n_expected=None, n_dims=len(coord_syms))
+    if np.any(idx < 0) or np.any(idx >= coord_arr.shape[0]):
+        raise ValueError(
+            f"Selection indices out of bounds for coords with {coord_arr.shape[0]} rows."
+        )
+
+    return [
+        {sym: sp.Float(coord_arr[int(i), k]) for k, sym in enumerate(coord_syms)}
+        for i in idx
+    ]
+
+
 def restrict_expression(
     expr: Any,
     indices: Sequence[int] | np.ndarray,
@@ -82,29 +114,9 @@ def restrict_expression(
         return sp.Matrix([expr_list[int(i)] for i in idx])
 
     scalar_expr = sp.sympify(expr)
-    coord_syms = normalize_symbols(spatial_coords)
-    if not coord_syms:
-        return sp.Matrix([scalar_expr] * len(idx))
-
-    if coords is None:
-        raise ValueError(
-            "Scalar template restriction requires numerical `coords` or runtime spatial arguments."
-        )
-
-    coord_arr = _normalize_coords(coords, n_expected=None, n_dims=len(coord_syms))
-    if np.any(idx < 0) or np.any(idx >= coord_arr.shape[0]):
-        raise ValueError(
-            f"Selection indices out of bounds for coords with {coord_arr.shape[0]} rows."
-        )
-
     # Instantiate only the ell selected rows instead of building an O(n) symbolic vector.
-    restricted_rows = [
-        scalar_expr.subs(
-            {sym: sp.Float(coord_arr[int(i), k]) for k, sym in enumerate(coord_syms)}
-        )
-        for i in idx
-    ]
-    return sp.Matrix(restricted_rows)
+    subs_list = _coord_substitutions(idx, spatial_coords=spatial_coords, coords=coords)
+    return sp.Matrix([scalar_expr.subs(s) if s else scalar_expr for s in subs_list])
 
 
 def _collect_free_symbols_and_indexed(expr: Any) -> tuple[set[sp.Basic], set[sp.Indexed]]:
