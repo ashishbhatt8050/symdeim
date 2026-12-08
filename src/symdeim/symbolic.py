@@ -19,14 +19,19 @@ def normalize_symbols(syms: Any) -> tuple[sp.Basic, ...]:
     return tuple(syms)
 
 
+def _ensure_sympy_expr(val: Any) -> sp.Expr:
+    """Fast-path conversion to ``sp.Expr`` without redundant ``sympify`` calls."""
+    return val if isinstance(val, sp.Expr) else sp.sympify(val)
+
+
 def as_expression_list(expr: Any) -> list[sp.Expr]:
     """Convert a symbolic vector or matrix column into a flat list of SymPy expressions."""
     if isinstance(expr, sp.MatrixBase):
-        return [sp.sympify(e) for e in expr]
+        return [_ensure_sympy_expr(e) for e in expr]
     if isinstance(expr, np.ndarray):
-        return [sp.sympify(e) for e in expr.ravel()]
+        return [_ensure_sympy_expr(e) for e in expr.ravel()]
     if isinstance(expr, (list, tuple)):
-        return [sp.sympify(e) for e in expr]
+        return [_ensure_sympy_expr(e) for e in expr]
     raise TypeError(
         f"Expected a vector symbolic expression (Matrix, list, tuple, or ndarray), got {type(expr).__name__}."
     )
@@ -107,11 +112,16 @@ def restrict_expression(
         raise ValueError(f"Expected 1D index array, got shape {idx.shape}.")
 
     if isinstance(expr, (sp.MatrixBase, list, tuple, np.ndarray)):
-        expr_list = as_expression_list(expr)
-        n = len(expr_list)
+        if isinstance(expr, np.ndarray):
+            flat_seq = expr.ravel()
+            n = len(flat_seq)
+            if np.any(idx < 0) or np.any(idx >= n):
+                raise ValueError(f"Selection indices out of bounds for vector of length {n}.")
+            return sp.Matrix([_ensure_sympy_expr(flat_seq[int(i)]) for i in idx])
+        n = len(expr)
         if np.any(idx < 0) or np.any(idx >= n):
             raise ValueError(f"Selection indices out of bounds for vector of length {n}.")
-        return sp.Matrix([expr_list[int(i)] for i in idx])
+        return sp.Matrix([_ensure_sympy_expr(expr[int(i)]) for i in idx])
 
     scalar_expr = sp.sympify(expr)
     # Instantiate only the ell selected rows instead of building an O(n) symbolic vector.

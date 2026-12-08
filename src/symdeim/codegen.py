@@ -61,7 +61,15 @@ def _prepare_arguments(
             arg_specs.append(("vector", len(tokens)))
 
     if subs_map:
-        expr_list = [e.subs(subs_map) for e in expr_list]
+        has_indexed = any(isinstance(k, sp.Indexed) for k in subs_map)
+        replaced: list[sp.Expr] = []
+        for e in expr_list:
+            tokens: set[sp.Basic] = set(e.free_symbols)
+            if has_indexed:
+                tokens.update(e.atoms(sp.Indexed))
+            local_map = {tok: subs_map[tok] for tok in tokens if tok in subs_map}
+            replaced.append(e.xreplace(local_map) if local_map else e)
+        expr_list = replaced
     return expr_list, lambdify_args, arg_specs
 
 

@@ -175,3 +175,60 @@ def test_smdeim_project_basis_and_reconstruct_reduced() -> None:
         smdeim.project_basis(v_l)  # non-square requires right_basis
     with pytest.raises(ValueError):
         sm_sq.reconstruct_reduced(np.ones(3), proj_sq)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "numba"])
+def test_smdeim_compile_from_residual_and_selected_only(backend: str) -> None:
+    if backend == "numba":
+        pytest.importorskip("numba")
+
+    n = 30
+    h = 1.0 / (n + 1)
+    x_grid = np.linspace(h, 1.0 - h, n)
+    u_syms = sp.symbols(f"u_:{n}")
+    mu_sym = sp.Symbol("mu")
+    expr = [
+        (2 * u_syms[i] - (u_syms[i - 1] if i > 0 else 0) - (u_syms[i + 1] if i < n - 1 else 0)) / (h**2)
+        + u_syms[i] * ((u_syms[i + 1] if i < n - 1 else 0) - (u_syms[i - 1] if i > 0 else 0)) / (2 * h)
+        + mu_sym * u_syms[i] ** 3
+        for i in range(n)
+    ]
+    nz_rows, nz_cols, nz_exprs, shape = symbolic_sparse_jacobian(expr, u_syms)
+    # Build numeric sparse snapshots analytically
+    snaps = []
+    for mv in np.linspace(0.5, 4.0, 8):
+        uv = np.sin(np.pi * x_grid) * (1.0 + 0.1 * float(mv))
+        j = np.zeros((n, n))
+        for i in range(n):
+            ul = uv[i - 1] if i > 0 else 0.0
+            ur = uv[i + 1] if i < n - 1 else 0.0
+            j[i, i] = 2.0 / (h**2) + (ur - ul) / (2 * h) + 3.0 * float(mv) * uv[i] ** 2
+            if i > 0:
+                j[i, i - 1] = -1.0 / (h**2) - uv[i] / (2 * h)
+            if i < n - 1:
+                j[i, i + 1] = -1.0 / (h**2) + uv[i] / (2 * h)
+        snaps.append(j[nz_rows, nz_cols])
+
+    smdeim = SparseMatrixDEIM.from_snapshots(np.column_stack(snaps), nz_rows, nz_cols, shape, s=6)
+    eval_full_api = smdeim.compile(nz_exprs, state_vars=u_syms, parameters=[mu_sym], backend=backend)
+    st_full = smdeim.source_dofs.copy()
+
+    eval_res_api = smdeim.compile_from_residual(
+        expr, state_vars=u_syms, parameters=[mu_sym], backend=backend
+    )
+    st_res = smdeim.source_dofs.copy()
+    assert np.array_equal(st_full, st_res)
+
+    sel_exprs = [nz_exprs[int(i)] for i in smdeim.indices]
+    eval_sel_api = smdeim.compile(
+        sel_exprs, state_vars=u_syms, parameters=[mu_sym], backend=backend, selected_only=True
+    )
+
+    u_test = np.sin(np.pi * x_grid) * 1.1
+    v_ref = eval_full_api(u_test, 2.3)
+    assert np.allclose(eval_res_api(u_test, 2.3), v_ref, atol=1e-14)
+    assert np.allclose(eval_res_api(u_test[st_res], 2.3), v_ref, atol=1e-14)
+    assert np.allclose(eval_sel_api(u_test, 2.3), v_ref, atol=1e-14)
+
+    with pytest.raises(ValueError):
+        smdeim.compile(sel_exprs[:-1], selected_only=True)

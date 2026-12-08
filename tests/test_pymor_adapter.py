@@ -462,3 +462,139 @@ def test_symdeim_hyper_reduced_strict_online_separation_and_numba(monkeypatch: p
 
     assert np.allclose(hr_nb.apply(u_r, mu=mu).to_numpy(), ref_apply, atol=1e-13, rtol=1e-13)
     assert np.allclose(hr_nb.jacobian(u_r[0], mu=mu).matrix, ref_jac, atol=1e-13, rtol=1e-13)
+
+
+def test_symdeim_hyper_reduced_uses_targeted_o_s_diff_without_full_jacobian(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify direct expr construction never invokes O(nnz) symbolic_sparse_jacobian."""
+    import symdeim.pymor_adapter as adapter_mod
+
+    n = 16
+    u_syms = sp.symbols(f"u_:{n}")
+    mu_sym = sp.Symbol("mu")
+    expr = [
+        4 * u_syms[i]
+        - (u_syms[i - 1] if i > 0 else 0)
+        - (u_syms[i + 1] if i < n - 1 else 0)
+        + mu_sym * u_syms[i] ** 3
+        for i in range(n)
+    ]
+    nz_rows, nz_cols, _, shape = symbolic_sparse_jacobian(expr, u_syms)
+
+    # Guard against accidental O(nnz) symbolic_sparse_jacobian inside SymDEIMHyperReducedOperator
+    monkeypatch.setattr(
+        adapter_mod,
+        "symbolic_sparse_jacobian",
+        lambda *a, **kw: pytest.fail("O(nnz) symbolic_sparse_jacobian must not be called here"),
+    )
+
+    rng = np.random.default_rng(17)
+    v_mat, _ = np.linalg.qr(rng.normal(size=(n, 4)))
+    f_basis, _ = np.linalg.qr(rng.normal(size=(n, 6)))
+    j_snaps = np.column_stack([1.0 + 0.1 * k + np.sin(np.arange(len(nz_rows))) for k in range(1, 7)])
+
+    f_deim = SymDEIM(f_basis, method="qdeim")
+    smdeim = SparseMatrixDEIM.from_snapshots(j_snaps, nz_rows, nz_cols, shape, s=5)
+    hr_op = SymDEIMHyperReducedOperator(
+        basis=v_mat,
+        f_deim=f_deim,
+        smdeim=smdeim,
+        expr=expr,
+        state_vars=u_syms,
+        parameter_symbols={"mu": mu_sym},
+    )
+    u_r = hr_op.source.make_array(rng.normal(scale=0.3, size=(4, 1)))
+    mu = hr_op.parameters.parse(2.0)
+    j_mat = hr_op.jacobian(u_r[0], mu=mu).matrix
+    assert j_mat.shape == (4, 4)
+    assert np.all(np.isfinite(j_mat))
+
+
+def test_2d_backward_euler_reduced_newton_parity() -> None:
+    """Verify Backward Euler Newton step parity for a 2D 5-point nonlinear PDE."""
+    import scipy.sparse as sps
+    import sympy as sp
+
+    nx = 5
+    n = nx * nx
+    h = 1.0 / (nx + 1)
+    eps2 = 0.02
+    dt = 0.05
+
+    u_syms = sp.symbols(f"u_:{n}")
+    mu_sym = sp.Symbol("mu")
+    expr_nl = []
+    rows, cols = [], []
+    for i in range(nx):
+        for j in range(nx):
+            p = i * nx + j
+            uc = u_syms[p]
+            uw = u_syms[(i - 1) * nx + j] if i > 0 else 0
+            ue = u_syms[(i + 1) * nx + j] if i < nx - 1 else 0
+            us = u_syms[p - 1] if j > 0 else 0
+            un = u_syms[p + 1] if j < nx - 1 else 0
+            expr_nl.append(0.5 * uc * ((ue - uw) + (un - us)) / (2.0 * h) + mu_sym * (uc**3 - uc))
+            if i > 0:
+                rows.append(p)
+                cols.append((i - 1) * nx + j)
+            if j > 0:
+                rows.append(p)
+                cols.append(p - 1)
+            rows.append(p)
+            cols.append(p)
+            if j < nx - 1:
+                rows.append(p)
+                cols.append(p + 1)
+            if i < nx - 1:
+                rows.append(p)
+                cols.append((i + 1) * nx + j)
+
+    nz_rows = np.asarray(rows, dtype=np.intp)
+    nz_cols = np.asarray(cols, dtype=np.intp)
+    d1 = sps.diags([-1.0, 2.0, -1.0], [-1, 0, 1], shape=(nx, nx), format="csr")
+    l_mat = (eps2 / (h**2)) * (sps.kron(d1, sps.eye(nx)) + sps.kron(sps.eye(nx), d1)).toarray()
+
+    c1 = np.linspace(h, 1.0 - h, nx)
+    xx, yy = np.meshgrid(c1, c1, indexing="ij")
+    u0 = (0.5 * np.sin(np.pi * xx) * np.sin(np.pi * yy)).ravel()
+
+    # Exact full-order Backward Euler step at mu=2.0 using symbolic evaluation
+    op_nl = SymDEIMOperator(expr_nl, u_syms, parameter_symbols={"mu": mu_sym})
+    mu_val = op_nl.parameters.parse(2.0)
+
+    u_fom = u0.copy()
+    for _ in range(10):
+        u_va = op_nl.source.make_array(u_fom[:, None])
+        nl_v = op_nl.apply(u_va, mu=mu_val).to_numpy()[:, 0]
+        j_v = op_nl.jacobian(u_va, mu=mu_val).matrix
+        j_dense = j_v.toarray() if sps.issparse(j_v) else j_v
+        res = u_fom - u0 + dt * (l_mat @ u_fom + nl_v)
+        if np.linalg.norm(res) < 1e-12:
+            break
+        u_fom = u_fom + np.linalg.solve(np.eye(n) + dt * (l_mat + j_dense), -res)
+
+    # Full-rank POD / DEIM / SMDEIM should reproduce FOM step to near machine precision
+    v_full = np.eye(n)
+    f_deim = SymDEIM(np.eye(n), method="qdeim")
+    smdeim = SparseMatrixDEIM(np.eye(len(nz_rows)), nz_rows, nz_cols, (n, n), method="qdeim")
+    hr_op = SymDEIMHyperReducedOperator(
+        basis=v_full,
+        f_deim=f_deim,
+        smdeim=smdeim,
+        expr=expr_nl,
+        state_vars=u_syms,
+        parameter_symbols={"mu": mu_sym},
+    )
+    l_red = v_full.T @ l_mat @ v_full
+    u_rom = u0.copy()
+    for _ in range(10):
+        u_va = hr_op.source.make_array(u_rom[:, None])
+        nl_r = hr_op.apply(u_va, mu=mu_val).to_numpy()[:, 0]
+        res = u_rom - u0 + dt * (l_red @ u_rom + nl_r)
+        if np.linalg.norm(res) < 1e-12:
+            break
+        j_r = hr_op.jacobian(u_va, mu=mu_val).matrix
+        u_rom = u_rom + np.linalg.solve(np.eye(n) + dt * (l_red + j_r), -res)
+
+    assert np.allclose(u_rom, u_fom, atol=1e-12)

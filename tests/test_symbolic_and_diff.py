@@ -3,7 +3,12 @@
 import numpy as np
 import sympy as sp
 
-from symdeim.diff import symbolic_hessian, symbolic_jacobian, symbolic_sparse_jacobian
+from symdeim.diff import (
+    symbolic_hessian,
+    symbolic_jacobian,
+    symbolic_sparse_jacobian,
+    symbolic_sparse_jacobian_entries,
+)
 from symdeim.symbolic import discover_stencil, restrict_expression
 
 
@@ -93,3 +98,42 @@ def test_symbolic_jacobian_sparse_jacobian_and_hessian() -> None:
         ]
     )
     assert np.allclose(hs_num, hs_ref, atol=1e-14)
+
+
+def test_symbolic_sparse_jacobian_entries_targeted_and_validation() -> None:
+    n = 9
+    u_syms = sp.symbols(f"u_:{n}")
+    mu_sym = sp.Symbol("mu")
+    expr = [
+        4 * u_syms[i]
+        - (u_syms[i - 1] if i > 0 else 0)
+        - (u_syms[i + 1] if i < n - 1 else 0)
+        + mu_sym * u_syms[i] ** 3
+        for i in range(n)
+    ]
+    rows_full, cols_full, derivs_full, _ = symbolic_sparse_jacobian(expr, u_syms)
+    full_map = {(int(r), int(c)): d for r, c, d in zip(rows_full, cols_full, derivs_full)}
+
+    # Request only 3 targeted entries including a zero entry (0, 5)
+    sel_rows = np.array([0, 4, 4, 0])
+    sel_cols = np.array([0, 3, 4, 5])
+    sel_exprs = symbolic_sparse_jacobian_entries(expr, u_syms, sel_rows, sel_cols)
+    assert len(sel_exprs) == 4
+    subs = {sym: 0.2 * (k + 1) for k, sym in enumerate(u_syms)}
+    subs[mu_sym] = 1.7
+    for r, c, d_expr in zip(sel_rows, sel_cols, sel_exprs):
+        ref = full_map.get((int(r), int(c)), sp.Integer(0))
+        assert np.isclose(float(d_expr.subs(subs)), float(ref.subs(subs)), atol=1e-14)
+
+    # IndexedBase support + validation errors
+    u_base = sp.IndexedBase("u")
+    expr_idx = [u_base[i] ** 2 + (u_base[i + 1] if i < n - 1 else 0) for i in range(n)]
+    d_idx = symbolic_sparse_jacobian_entries(expr_idx, u_base, [2, 2], [2, 3])
+    assert d_idx[0] == 2 * u_base[2] and d_idx[1] == 1
+
+    with np.testing.assert_raises(ValueError):
+        symbolic_sparse_jacobian_entries(expr, u_syms, [n], [0])
+    with np.testing.assert_raises(ValueError):
+        symbolic_sparse_jacobian_entries(expr, u_syms, [0], [n])
+    with np.testing.assert_raises(ValueError):
+        symbolic_sparse_jacobian_entries(expr, u_syms, [0, 1], [0])

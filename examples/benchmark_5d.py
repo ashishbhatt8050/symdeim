@@ -1,4 +1,4 @@
-"""5D parameterized benchmark reproducing Section 3.1 of the SymDEIM manuscript.
+"""5D parameterized benchmark reproducing Study B of the SymDEIM manuscript.
 
 Evaluates:
     f(x, mu) = 1 / sqrt(||x - mu||_2^2 + 0.1^2)
@@ -6,6 +6,12 @@ on [0.1, 0.9]^5 (Cartesian grid with 10^5 points) using a 60:40 split of
 100 * d = 500 uniformly random parameter samples in [-1, -0.01]^5
 (n_train = 300 snapshots, n_test = 200 unseen test runs) across QDEIM basis sizes
 ell in {5, 10, 15, 20, 25}.
+
+Also benchmarks:
+1. Exact symbolic spatial Jacobian df/dx vs. Forward and Central finite differences
+   across step sizes h in 10^{-11}..10^{-2} (without Hessian overhead).
+2. Symbolic common subexpression elimination (``apply_cse``) operation counts.
+3. Compiled online throughput for NumPy vs. Numba backends.
 """
 
 from __future__ import annotations
@@ -17,13 +23,41 @@ import time
 import numpy as np
 import sympy as sp
 
-from symdeim import SymDEIM
+from symdeim import SymDEIM, apply_cse
 
 
 def f_numerical(coords: np.ndarray, mu: np.ndarray) -> np.ndarray:
     """Evaluate 5D kernel at coordinate rows (m, d)."""
     dist_sq = np.sum((coords - mu) ** 2, axis=1)
     return 1.0 / np.sqrt(dist_sq + 0.1**2)
+
+
+def df_dx_analytic(coords: np.ndarray, mu: np.ndarray) -> np.ndarray:
+    """Exact spatial Jacobian df/dx of shape (m, d) for the 5D kernel."""
+    diff = coords - mu
+    denom3 = (np.sum(diff**2, axis=1, keepdims=True) + 0.1**2) ** 1.5
+    return -diff / denom3
+
+
+def _count_cse_ops(expr_mat: sp.Matrix) -> tuple[int, int, int]:
+    """Return (raw_ops, cse_ops, num_subexprs) for a symbolic matrix."""
+    raw_ops = int(sp.count_ops(expr_mat))
+    repls, reduced = apply_cse(expr_mat)
+    cse_ops = sum(int(sp.count_ops(sub)) for _, sub in repls) + sum(
+        int(sp.count_ops(r)) for r in reduced
+    )
+    return raw_ops, cse_ops, len(repls)
+
+
+def _time_single_call(fn, args_list: list[tuple[float, ...]], repeats: int = 5) -> list[float]:
+    """Time per-call latency (ms) averaged over ``repeats`` sweeps for stable timing."""
+    per_query_ms = [0.0] * len(args_list)
+    for _ in range(repeats):
+        for idx, args in enumerate(args_list):
+            t0 = time.perf_counter()
+            _ = fn(*args)
+            per_query_ms[idx] += (time.perf_counter() - t0) * 1e3
+    return [t / repeats for t in per_query_ms]
 
 
 def run_benchmark(
@@ -47,6 +81,7 @@ def run_benchmark(
     mu_all = rng.uniform(-1.0, -0.01, size=(n_samples, dim))
     mu_train = mu_all[:n_train]
     mu_tests = mu_all[n_train:]
+    mu_args_list = [tuple(float(v) for v in m) for m in mu_tests]
     snapshots = np.column_stack([f_numerical(coords, m) for m in mu_train])
 
     u_full, _, _ = np.linalg.svd(snapshots, full_matrices=False)
@@ -56,28 +91,50 @@ def run_benchmark(
     mu_syms = sp.symbols(f"mu_:{dim}")
     f_expr = 1 / sp.sqrt(sum((x_syms[k] - mu_syms[k]) ** 2 for k in range(dim)) + sp.Float(0.1) ** 2)
 
-    print(f"5D Benchmark: dim={dim}, n={n}, n_train={n_train}, n_test={n_test}")
-    print("-" * 78)
+    try:
+        import numba  # noqa: F401
+
+        has_numba = True
+    except ImportError:
+        has_numba = False
+
+    print(f"5D Benchmark (Study B): dim={dim}, n={n}, n_train={n_train}, n_test={n_test}")
+    print("-" * 88)
     print(f"{'ell':<6} {'Method':<20} {'Rel. L2 Error (mean ± std)':<30} {'Time (ms)'}")
-    print("-" * 78)
+    print("-" * 88)
 
     hist_err_a, hist_err_b, hist_time_a, hist_time_b = [], [], [], []
+    cse_stats: list[tuple[int, int, int, int]] = []
+    backend_stats: list[tuple[int, float, float, float, float]] = []
+
+    rep_deim = None
+    rep_jac_np = None
+    rep_jac_nb = None
 
     for ell in ell_values:
         deim = SymDEIM(basis=u_full[:, :ell], method="qdeim", coords=coords)
-        eval_f = deim.compile(
+
+        t0_c = time.perf_counter()
+        eval_f_np, eval_jac_np = deim.compile(
             expr=f_expr,
             spatial_coords=x_syms,
             parameters=mu_syms,
+            wrt=x_syms,
+            compute_jacobian=True,
             backend="numpy",
+            cse=True,
         )
-        _ = deim.reconstruct(eval_f(*mu_tests[0].tolist()))
+        t_comp_np = (time.perf_counter() - t0_c) * 1e3
+        _ = eval_f_np(*mu_args_list[0])
+        _ = eval_jac_np(*mu_args_list[0])
+
+        raw_ops, cse_ops, n_sub = _count_cse_ops(deim.restricted_jacobian_expr)
+        cse_stats.append((ell, raw_ops, cse_ops, n_sub))
 
         err_a, time_a = [], []
-        for m, f_ref in zip(mu_tests, f_truth):
-            m_args = [float(v) for v in m]
+        for m_args, f_ref in zip(mu_args_list, f_truth):
             t0 = time.perf_counter()
-            f_approx = deim.reconstruct(eval_f(*m_args))
+            f_approx = deim.reconstruct(eval_f_np(*m_args))
             time_a.append((time.perf_counter() - t0) * 1e3)
             err_a.append(np.linalg.norm(f_ref - f_approx) / np.linalg.norm(f_ref))
 
@@ -94,8 +151,134 @@ def run_benchmark(
         hist_time_a.append(time_a)
         hist_time_b.append(time_b)
 
-        print(f"{ell:<6} {'A (SymDEIM)':<20} {np.mean(err_a):.2e} ± {np.std(err_a):.1e}          {np.mean(time_a):.3f} ± {np.std(time_a):.3f}")
-        print(f"{ell:<6} {'B (Numerical)':<20} {np.mean(err_b):.2e} ± {np.std(err_b):.1e}          {np.mean(time_b):.3f} ± {np.std(time_b):.3f}")
+        print(
+            f"{ell:<6} {'A (SymDEIM)':<20} {np.mean(err_a):.2e} ± {np.std(err_a):.1e}          "
+            f"{np.mean(time_a):.3f} ± {np.std(time_a):.3f}"
+        )
+        print(
+            f"{ell:<6} {'B (Numerical)':<20} {np.mean(err_b):.2e} ± {np.std(err_b):.1e}          "
+            f"{np.mean(time_b):.3f} ± {np.std(time_b):.3f}"
+        )
+
+        # Kernel throughput benchmark (f + spatial Jacobian evaluation, NumPy vs. Numba)
+        t_j_np = float(np.mean(_time_single_call(eval_jac_np, mu_args_list, repeats=20)))
+        t_j_nb = float("nan")
+        t_comp_nb = float("nan")
+        eval_jac_nb = None
+        if has_numba:
+            t0_nb = time.perf_counter()
+            eval_f_nb, eval_jac_nb = deim.compile(
+                expr=f_expr,
+                spatial_coords=x_syms,
+                parameters=mu_syms,
+                wrt=x_syms,
+                compute_jacobian=True,
+                backend="numba",
+                cse=True,
+            )
+            _ = eval_f_nb(*mu_args_list[0])
+            _ = eval_jac_nb(*mu_args_list[0])
+            t_comp_nb = (time.perf_counter() - t0_nb) * 1e3
+            t_j_nb = float(np.mean(_time_single_call(eval_jac_nb, mu_args_list, repeats=20)))
+
+        backend_stats.append((ell, t_comp_np, t_comp_nb, t_j_np, t_j_nb))
+        if ell == ell_values[-1]:
+            rep_deim = deim
+            rep_jac_np = eval_jac_np
+            rep_jac_nb = eval_jac_nb
+
+    # 2. CSE Op-Count Reduction & Backend Throughput Table
+    print("\nCSE Ablation & Jacobian Kernel Throughput (df/dx, shape = (ell, 5)):")
+    print("-" * 88)
+    print(
+        f"{'ell':<6} {'Raw ops':<10} {'CSE ops':<10} {'Subexprs':<10} "
+        f"{'Reduction':<12} {'NumPy J (ms)':<15} {'Numba J (ms)'}"
+    )
+    print("-" * 88)
+    for (ell, raw_ops, cse_ops, n_sub), (_, _, _, t_np, t_nb) in zip(cse_stats, backend_stats):
+        red_pct = 100.0 * (1.0 - cse_ops / max(raw_ops, 1))
+        print(
+            f"{ell:<6} {raw_ops:<10} {cse_ops:<10} {n_sub:<10} "
+            f"{red_pct:>5.1f}%       {t_np:<15.4f} {t_nb:.4f}"
+        )
+
+    # 3. Exact Symbolic vs. Forward/Central FD Spatial Jacobian across step sizes h
+    assert rep_deim is not None and rep_jac_np is not None
+    coords_sel = coords[rep_deim.indices]
+    j_truth_all = [df_dx_analytic(coords_sel, m) for m in mu_tests]
+    j_norms = [float(np.linalg.norm(jt)) for jt in j_truth_all]
+
+    h_values = tuple(10.0**p for p in range(-11, -1))
+    fwd_means, cen_means = [], []
+
+    def _eval_fd_jacobian(m_vec: np.ndarray, h: float, central: bool) -> np.ndarray:
+        j_fd = np.empty((rep_deim.ell, dim), dtype=float)
+        f0 = None if central else f_numerical(coords_sel, m_vec)
+        for k in range(dim):
+            shift = np.zeros(dim, dtype=float)
+            shift[k] = h
+            if central:
+                j_fd[:, k] = (
+                    f_numerical(coords_sel + shift, m_vec)
+                    - f_numerical(coords_sel - shift, m_vec)
+                ) / (2.0 * h)
+            else:
+                assert f0 is not None
+                j_fd[:, k] = (f_numerical(coords_sel + shift, m_vec) - f0) / h
+        return j_fd
+
+    print(
+        f"\nSpatial Jacobian df/dx Verification vs. Analytic Truth "
+        f"(ell={rep_deim.ell}, d={dim}, n_test={n_test}):"
+    )
+    print("-" * 88)
+    print(f"{'Step h':<12} {'Forward FD Rel Err':<26} {'Central FD Rel Err'}")
+    print("-" * 88)
+    for h in h_values:
+        fwd_errs, cen_errs = [], []
+        for m, jt, jn in zip(mu_tests, j_truth_all, j_norms):
+            j_fwd = _eval_fd_jacobian(m, h, central=False)
+            j_cen = _eval_fd_jacobian(m, h, central=True)
+            fwd_errs.append(float(np.linalg.norm(j_fwd - jt) / jn))
+            cen_errs.append(float(np.linalg.norm(j_cen - jt) / jn))
+        fwd_m = float(np.mean(fwd_errs))
+        cen_m = float(np.mean(cen_errs))
+        fwd_means.append(fwd_m)
+        cen_means.append(cen_m)
+        print(f"{h:<12.0e} {fwd_m:.3e} ± {np.std(fwd_errs):.1e}        {cen_m:.3e} ± {np.std(cen_errs):.1e}")
+
+    def _time_fd(central: bool) -> float:
+        times = []
+        for m in mu_tests:
+            t0 = time.perf_counter()
+            _ = _eval_fd_jacobian(m, 1e-6, central=central)
+            times.append((time.perf_counter() - t0) * 1e3)
+        return float(np.mean(times))
+
+    sym_np_errs = [
+        float(np.linalg.norm(rep_jac_np(*m_args) - jt) / jn)
+        for m_args, jt, jn in zip(mu_args_list, j_truth_all, j_norms)
+    ]
+    sym_np_mean = float(np.mean(sym_np_errs))
+    t_fwd_ms = _time_fd(central=False)
+    t_cen_ms = _time_fd(central=True)
+    t_sym_np_ms = backend_stats[-1][3]
+    t_sym_nb_ms = backend_stats[-1][4]
+
+    print("-" * 88)
+    print(
+        f"SymDEIM Symbolic (NumPy) : {sym_np_mean:.3e} ± {np.std(sym_np_errs):.1e}  |  "
+        f"Time={t_sym_np_ms:.4f} ms vs. Forward FD={t_fwd_ms:.4f} ms, Central FD={t_cen_ms:.4f} ms"
+    )
+    if rep_jac_nb is not None:
+        sym_nb_errs = [
+            float(np.linalg.norm(rep_jac_nb(*m_args) - jt) / jn)
+            for m_args, jt, jn in zip(mu_args_list, j_truth_all, j_norms)
+        ]
+        print(
+            f"SymDEIM Symbolic (Numba) : {np.mean(sym_nb_errs):.3e} ± {np.std(sym_nb_errs):.1e}  |  "
+            f"Time={t_sym_nb_ms:.4f} ms"
+        )
 
     if plot or save_dir:
         import matplotlib.pyplot as plt
@@ -107,12 +290,13 @@ def run_benchmark(
         )
 
         configure_matplotlib()
-        mean_err_a = [np.mean(e) for e in hist_err_a]
-        mean_err_b = [np.mean(e) for e in hist_err_b]
-        mean_time_a = [np.mean(t) for t in hist_time_a]
-        mean_time_b = [np.mean(t) for t in hist_time_b]
+        mean_err_a = [float(np.mean(e)) for e in hist_err_a]
+        mean_err_b = [float(np.mean(e)) for e in hist_err_b]
+        mean_time_a = [float(np.mean(t)) for t in hist_time_a]
+        mean_time_b = [float(np.mean(t)) for t in hist_time_b]
 
-        fig, ax1 = plt.subplots(figsize=(6.4, 4.5))
+        # Figure 1: Existing 5D error and online evaluation time scaling
+        fig1, ax1 = plt.subplots(figsize=(6.4, 4.5))
         ax1.semilogy(
             ell_values,
             mean_err_a,
@@ -170,23 +354,68 @@ def run_benchmark(
             ncol=2,
             framealpha=0.9,
         )
+        fig1.tight_layout()
 
-        fig.tight_layout()
+        # Figure 2: Exact symbolic vs. finite-difference spatial Jacobian V-curve
+        fig2, ax_j = plt.subplots(figsize=(6.4, 4.5))
+        h_arr = np.asarray(h_values, dtype=float)
+        sym_line = np.full_like(h_arr, max(sym_np_mean, 1e-16))
+        ax_j.loglog(
+            h_arr,
+            fwd_means,
+            "s--",
+            color=OKABE_ITO_PALETTE[1],
+            linewidth=2.0,
+            label="Forward FD",
+        )
+        ax_j.loglog(
+            h_arr,
+            cen_means,
+            "^:",
+            color=OKABE_ITO_PALETTE[2],
+            linewidth=2.0,
+            label="Central FD",
+        )
+        ax_j.loglog(
+            h_arr,
+            sym_line,
+            "o-",
+            color=OKABE_ITO_PALETTE[0],
+            linewidth=2.2,
+            label="SymDEIM symbolic",
+        )
+        ax_j.set_xlabel(r"Finite-difference step size ($h$)")
+        ax_j.set_ylabel("Mean relative Frobenius error")
+        finalize_axes(
+            ax_j, h_arr, np.concatenate([fwd_means, cen_means, sym_line]), x_log=True, y_log=True
+        )
+        ax_j.legend(
+            loc="lower center",
+            bbox_to_anchor=(0.5, 1.02),
+            ncol=3,
+            framealpha=0.9,
+        )
+        fig2.tight_layout()
+
         if save_dir:
             os.makedirs(save_dir, exist_ok=True)
-            out_path = os.path.join(save_dir, "benchmark_5d_scaling.pdf")
-            fig.savefig(out_path, bbox_inches="tight")
-            print(f"Saved figure: {out_path}")
+            out_path1 = os.path.join(save_dir, "benchmark_5d_scaling.pdf")
+            out_path2 = os.path.join(save_dir, "benchmark_5d_jacobian.pdf")
+            fig1.savefig(out_path1, bbox_inches="tight")
+            fig2.savefig(out_path2, bbox_inches="tight")
+            print(f"Saved figure: {out_path1}")
+            print(f"Saved figure: {out_path2}")
         if plot:
             plt.show()
         else:
-            plt.close(fig)
+            plt.close(fig1)
+            plt.close(fig2)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nx", type=int, default=10, help="Grid points per dimension.")
-    parser.add_argument("--plot", action="store_true", help="Display error and timing scaling plots.")
-    parser.add_argument("--save-dir", type=str, default=None, help="Directory to save PDF figure.")
+    parser.add_argument("--plot", action="store_true", help="Display benchmark plots.")
+    parser.add_argument("--save-dir", type=str, default=None, help="Directory to save PDF figures.")
     args = parser.parse_args()
     run_benchmark(nx=args.nx, plot=args.plot, save_dir=args.save_dir)

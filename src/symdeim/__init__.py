@@ -2,7 +2,12 @@
 
 from .codegen import apply_cse, compile_expression
 from .core import SymDEIM
-from .diff import symbolic_hessian, symbolic_jacobian, symbolic_sparse_jacobian
+from .diff import (
+    symbolic_hessian,
+    symbolic_jacobian,
+    symbolic_sparse_jacobian,
+    symbolic_sparse_jacobian_entries,
+)
 from .mdeim import SparseMatrixDEIM
 from .pymor_adapter import HAS_PYMOR, SymDEIMHyperReducedOperator, SymDEIMOperator
 from .selection import (
@@ -35,4 +40,5 @@ __all__ = [
     "symbolic_hessian",
     "symbolic_jacobian",
     "symbolic_sparse_jacobian",
+    "symbolic_sparse_jacobian_entries",
 ]

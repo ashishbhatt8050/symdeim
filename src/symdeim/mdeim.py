@@ -8,6 +8,7 @@ import numpy as np
 import scipy.sparse as sps
 
 from .codegen import compile_expression
+from .diff import symbolic_sparse_jacobian_entries
 from .selection import interpolation_matrix, select_indices
 from .symbolic import as_expression_list, discover_stencil, normalize_symbols
 
@@ -228,38 +229,16 @@ class SparseMatrixDEIM:
             singular_values=sigma,
         )
 
-    def compile(
+    def _compile_selected_expressions(
         self,
-        nz_exprs: Sequence[Any],
+        selected_exprs: list[Any],
         *,
         state_vars: Any = None,
         parameters: Any = None,
         backend: str = "numpy",
         cse: bool = True,
     ) -> Callable[..., np.ndarray]:
-        """Compile only the ell selected matrix entry expressions.
-
-        Parameters
-        ----------
-        nz_exprs:
-            Sequence of length ``nnz`` containing the symbolic expressions for each
-            nonzero entry (e.g. from ``symbolic_sparse_jacobian``).
-        state_vars:
-            Optional state variable symbols (length n) for automatic stencil discovery.
-        parameters:
-            Optional parameter symbols.
-        backend:
-            ``'numpy'`` or ``'numba'``.
-        cse:
-            Enable ``sympy.cse`` common subexpression elimination.
-        """
-        expr_list = as_expression_list(list(nz_exprs))
-        if len(expr_list) != self.nnz:
-            raise ValueError(
-                f"Expected {self.nnz} nonzero expressions, got {len(expr_list)}."
-            )
-
-        selected_exprs = [expr_list[int(i)] for i in self.indices]
+        """Discover input stencils and compile the s selected entry expressions."""
         self.restricted_exprs = selected_exprs
 
         param_syms = normalize_symbols(parameters)
@@ -311,6 +290,87 @@ class SparseMatrixDEIM:
             return raw_fn(u_loc, *args[1:])
 
         return eval_entries
+
+    def compile(
+        self,
+        nz_exprs: Sequence[Any],
+        *,
+        state_vars: Any = None,
+        parameters: Any = None,
+        backend: str = "numpy",
+        cse: bool = True,
+        selected_only: bool = False,
+    ) -> Callable[..., np.ndarray]:
+        """Compile only the s selected matrix entry expressions.
+
+        Parameters
+        ----------
+        nz_exprs:
+            Sequence of length ``nnz`` (default) containing symbolic expressions for
+            all nonzero entries, or length ``s`` if ``selected_only=True``.
+        state_vars:
+            Optional state variable symbols (length n) for automatic stencil discovery.
+        parameters:
+            Optional parameter symbols.
+        backend:
+            ``'numpy'`` or ``'numba'``.
+        cse:
+            Enable ``sympy.cse`` common subexpression elimination.
+        selected_only:
+            If True, interpret ``nz_exprs`` as already aligned to the ``s``
+            selected entries ``(selected_rows, selected_cols)``.
+        """
+        expr_list = as_expression_list(list(nz_exprs))
+        if selected_only:
+            if len(expr_list) != self.ell:
+                raise ValueError(
+                    f"Expected {self.ell} pre-selected expressions, got {len(expr_list)}."
+                )
+            selected_exprs = expr_list
+        else:
+            if len(expr_list) != self.nnz:
+                raise ValueError(
+                    f"Expected {self.nnz} nonzero expressions, got {len(expr_list)}."
+                )
+            selected_exprs = [expr_list[int(i)] for i in self.indices]
+
+        return self._compile_selected_expressions(
+            selected_exprs,
+            state_vars=state_vars,
+            parameters=parameters,
+            backend=backend,
+            cse=cse,
+        )
+
+    def compile_from_residual(
+        self,
+        expr: Any,
+        *,
+        state_vars: Any,
+        parameters: Any = None,
+        backend: str = "numpy",
+        cse: bool = True,
+        simplify: bool = False,
+    ) -> Callable[..., np.ndarray]:
+        """Differentiate and compile ONLY the s selected Jacobian entries from residual ``expr``.
+
+        Runs in O(s) symbolic differentiations instead of O(nnz), avoiding full
+        sparse Jacobian construction for large-scale PDEs.
+        """
+        selected_exprs = symbolic_sparse_jacobian_entries(
+            expr,
+            state_vars,
+            self.selected_rows,
+            self.selected_cols,
+            simplify=simplify,
+        )
+        return self._compile_selected_expressions(
+            selected_exprs,
+            state_vars=state_vars,
+            parameters=parameters,
+            backend=backend,
+            cse=cse,
+        )
 
     def reconstruct(
         self, restricted_values: np.ndarray, *, as_sparse: bool = True

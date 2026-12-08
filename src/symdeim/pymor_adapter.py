@@ -10,7 +10,7 @@ import sympy as sp
 
 from .codegen import compile_expression
 from .core import SymDEIM
-from .diff import symbolic_sparse_jacobian
+from .diff import symbolic_sparse_jacobian, symbolic_sparse_jacobian_entries
 from .mdeim import SparseMatrixDEIM, _as_basis_matrix
 from .symbolic import as_expression_list, discover_stencil, normalize_symbols
 
@@ -82,19 +82,6 @@ if HAS_PYMOR:
                 f"or [u[i] for i in range(n)]) to {owner_name}."
             )
         return normalize_symbols(state_vars)
-
-    def _align_sparse_jacobian_exprs(
-        expr_list: list[sp.Expr],
-        state_tuple: tuple[sp.Basic, ...],
-        nz_rows: np.ndarray,
-        nz_cols: np.ndarray,
-    ) -> list[sp.Expr]:
-        """Extract sparse Jacobian expressions ordered along ``(nz_rows, nz_cols)``."""
-        rows, cols, derivs, _ = symbolic_sparse_jacobian(expr_list, state_tuple)
-        if np.array_equal(rows, nz_rows) and np.array_equal(cols, nz_cols):
-            return derivs
-        expr_map = {(int(r), int(c)): d for r, c, d in zip(rows, cols, derivs)}
-        return [expr_map.get((int(r), int(c)), sp.Integer(0)) for r, c in zip(nz_rows, nz_cols)]
 
     class _RestrictableMatrixOperator(NumpyMatrixOperator):
         """NumpyMatrixOperator supporting row restriction for EmpiricalInterpolatedOperator."""
@@ -391,8 +378,10 @@ if HAS_PYMOR:
 
             if nz_exprs is not None:
                 resolved_nz_exprs = as_expression_list(list(nz_exprs))
+                jac_exprs_selected = False
             elif eval_jac is not None:
                 resolved_nz_exprs = []
+                jac_exprs_selected = True
             elif (
                 operator is not None
                 and hasattr(operator, "_jac_exprs")
@@ -400,10 +389,13 @@ if HAS_PYMOR:
                 and np.array_equal(operator._jac_cols, smdeim.nz_cols)
             ):
                 resolved_nz_exprs = list(operator._jac_exprs)
+                jac_exprs_selected = False
             else:
-                resolved_nz_exprs = _align_sparse_jacobian_exprs(
-                    resolved_expr, resolved_state_vars, smdeim.nz_rows, smdeim.nz_cols
+                # O(s) targeted symbolic differentiation: differentiate only at SMDEIM-selected entries
+                resolved_nz_exprs = symbolic_sparse_jacobian_entries(
+                    resolved_expr, resolved_state_vars, smdeim.selected_rows, smdeim.selected_cols
                 )
+                jac_exprs_selected = True
 
             self.__auto_init(locals())
             self._param_map = param_map
@@ -438,6 +430,7 @@ if HAS_PYMOR:
                     parameters=param_syms,
                     backend=eff_backend,
                     cse=eff_cse,
+                    selected_only=jac_exprs_selected,
                 )
             else:
                 if smdeim.source_dofs is None:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import sympy as sp
@@ -69,6 +69,40 @@ def symbolic_jacobian(
     return jac
 
 
+def _prepare_state_dummies(
+    vars_tuple: tuple[sp.Basic, ...], prefix: str = "_sv_"
+) -> tuple[list[sp.Basic], dict[sp.Basic, sp.Symbol], dict[sp.Symbol, sp.Basic]]:
+    """Substitute non-Symbol state tokens (e.g. Indexed) with dummy Symbols."""
+    needs_dummy = any(not isinstance(v, sp.Symbol) for v in vars_tuple)
+    if not needs_dummy:
+        return list(vars_tuple), {}, {}
+    dummies: list[sp.Basic] = [
+        v if isinstance(v, sp.Symbol) else sp.Dummy(f"{prefix}{j}")
+        for j, v in enumerate(vars_tuple)
+    ]
+    to_dummy = {v: d for v, d in zip(vars_tuple, dummies) if v is not d}
+    from_dummy = {d: v for v, d in to_dummy.items()}
+    return dummies, to_dummy, from_dummy
+
+
+def _differentiate_entry(
+    work_expr: sp.Expr,
+    diff_var: sp.Basic,
+    from_dummy: dict[sp.Symbol, sp.Basic],
+    *,
+    simplify: bool,
+) -> sp.Expr:
+    """Differentiate a single row expression wrt one variable and post-process."""
+    d_expr = sp.diff(work_expr, diff_var)
+    if d_expr == 0:
+        return sp.Integer(0)
+    if from_dummy:
+        d_expr = d_expr.subs(from_dummy)
+    if simplify:
+        d_expr = sp.simplify(d_expr)
+    return d_expr
+
+
 def symbolic_sparse_jacobian(
     expr: Any, state_vars: Any, *, simplify: bool = False
 ) -> tuple[np.ndarray, np.ndarray, list[sp.Expr], tuple[int, int]]:
@@ -88,18 +122,7 @@ def symbolic_sparse_jacobian(
         return np.empty(0, dtype=np.intp), np.empty(0, dtype=np.intp), [], (m, n)
 
     stencils = discover_row_stencils(expr_list, vars_tuple)
-    needs_dummy = any(not isinstance(v, sp.Symbol) for v in vars_tuple)
-    if needs_dummy:
-        dummies = [
-            v if isinstance(v, sp.Symbol) else sp.Dummy(f"_sv_{j}")
-            for j, v in enumerate(vars_tuple)
-        ]
-        to_dummy = {v: d for v, d in zip(vars_tuple, dummies) if v is not d}
-        from_dummy = {d: v for v, d in to_dummy.items()}
-    else:
-        dummies = list(vars_tuple)
-        to_dummy = {}
-        from_dummy = {}
+    dummies, to_dummy, from_dummy = _prepare_state_dummies(vars_tuple)
 
     rows: list[int] = []
     cols: list[int] = []
@@ -110,15 +133,9 @@ def symbolic_sparse_jacobian(
             continue
         work_expr = row_expr.subs(to_dummy) if to_dummy else row_expr
         for j in col_indices:
-            d_expr = sp.diff(work_expr, dummies[j])
+            d_expr = _differentiate_entry(work_expr, dummies[j], from_dummy, simplify=simplify)
             if d_expr == 0:
                 continue
-            if from_dummy:
-                d_expr = d_expr.subs(from_dummy)
-            if simplify:
-                d_expr = sp.simplify(d_expr)
-                if d_expr == 0:
-                    continue
             rows.append(i)
             cols.append(j)
             derivs.append(d_expr)
@@ -129,6 +146,74 @@ def symbolic_sparse_jacobian(
         derivs,
         (m, n),
     )
+
+
+def symbolic_sparse_jacobian_entries(
+    expr: Any,
+    state_vars: Any,
+    rows: Sequence[int] | np.ndarray,
+    cols: Sequence[int] | np.ndarray,
+    *,
+    simplify: bool = False,
+) -> list[sp.Expr]:
+    """Compute symbolic Jacobian derivatives only at the requested ``(rows, cols)`` entries.
+
+    Achieves O(s) symbolic differentiation complexity when evaluating only ``s``
+    SMDEIM-selected matrix entries from an ``n``-dimensional residual vector.
+    """
+    rows_arr = np.asarray(rows, dtype=np.intp)
+    cols_arr = np.asarray(cols, dtype=np.intp)
+    if rows_arr.ndim != 1 or cols_arr.ndim != 1 or rows_arr.shape != cols_arr.shape:
+        raise ValueError("`rows` and `cols` must be 1D arrays of equal length.")
+
+    if isinstance(expr, sp.MatrixBase):
+        raw_seq: Any = expr
+        m = len(expr)
+    elif isinstance(expr, np.ndarray):
+        raw_seq = expr.ravel()
+        m = len(raw_seq)
+    elif isinstance(expr, (list, tuple)):
+        raw_seq = expr
+        m = len(expr)
+    else:
+        raw_seq = as_expression_list(expr)
+        m = len(raw_seq)
+
+    if len(rows_arr) == 0:
+        return []
+    if np.any(rows_arr < 0) or np.any(rows_arr >= m):
+        raise ValueError(f"`rows` contains indices out of bounds for length {m}.")
+
+    is_indexed_base = isinstance(state_vars, sp.IndexedBase)
+    if is_indexed_base:
+        if np.any(cols_arr < 0):
+            raise ValueError("`cols` contains negative indices for IndexedBase state_vars.")
+        unique_cols = np.unique(cols_arr)
+        idx_tokens = tuple(state_vars[int(c)] for c in unique_cols)
+        dummies, to_dummy, from_dummy = _prepare_state_dummies(idx_tokens, prefix="_svc_")
+        col_to_diff_var = {int(c): d for c, d in zip(unique_cols, dummies)}
+    else:
+        vars_tuple = normalize_symbols(state_vars)
+        n = len(vars_tuple)
+        if np.any(cols_arr < 0) or np.any(cols_arr >= n):
+            raise ValueError(f"`cols` contains indices out of bounds for {n} state variables.")
+        dummies, to_dummy, from_dummy = _prepare_state_dummies(vars_tuple)
+        col_to_diff_var = {j: dummies[j] for j in range(n)}
+
+    row_cache: dict[int, sp.Expr] = {}
+    derivs: list[sp.Expr] = []
+
+    for r_raw, c_raw in zip(rows_arr, cols_arr):
+        r, c = int(r_raw), int(c_raw)
+        if r not in row_cache:
+            raw_r = raw_seq[r]
+            row_expr = raw_r if isinstance(raw_r, sp.Expr) else sp.sympify(raw_r)
+            row_cache[r] = row_expr.subs(to_dummy) if to_dummy else row_expr
+        derivs.append(
+            _differentiate_entry(row_cache[r], col_to_diff_var[c], from_dummy, simplify=simplify)
+        )
+
+    return derivs
 
 
 def symbolic_hessian(
