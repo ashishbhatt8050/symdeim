@@ -1,4 +1,4 @@
-"""Study C: 2D transient convective Allen-Cahn PDE with O(s) SMDEIM and pyMOR.
+"""Example 3: 2D transient convective Allen-Cahn PDE with O(s) SMDEIM and pyMOR.
 
 Solves on Omega = (0, 1)^2 with u|_{dOmega} = 0 and t in [0, T]:
     du/dt - eps^2 * Delta u + mu1 * u * (u_x + u_y) + mu2 * (u^3 - u) = g(x, y)
@@ -15,8 +15,8 @@ Demonstrates:
 2. Genuine end-to-end wall-clock trajectory speedup against an unbiased, vectorized
    NumPy/SciPy CSR full-order Backward Euler + Newton solver (NumPy vs. Numba).
 3. Offline-to-online break-even trajectory count.
-4. Per-step quasi-Newton (small SMDEIM rank s) vs. slope-2 quadratic Newton
-   convergence (adequate s) at n = 6,400 while evaluating < 0.2% of nonzeros.
+4. Accelerated Newton convergence across SMDEIM ranks s at n = 6,400 while
+   evaluating < 0.2% of sparse Jacobian nonzeros.
 """
 
 from __future__ import annotations
@@ -582,10 +582,21 @@ def run_benchmark(
     )
 
     if plot or save_dir:
+        import math
         import matplotlib.pyplot as plt
         from _plot_style import OKABE_ITO_PALETTE, configure_matplotlib, finalize_axes
 
         configure_matplotlib()
+        plt.rcParams.update(
+            {
+                "font.size": 14,
+                "axes.titlesize": 15,
+                "axes.labelsize": 14,
+                "legend.fontsize": 12,
+                "xtick.labelsize": 13,
+                "ytick.labelsize": 13,
+            }
+        )
 
         # Figure 1: Apples-to-apples offline differentiation/setup cost & online speedup
         fig1, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.8, 4.5))
@@ -614,7 +625,13 @@ def run_benchmark(
         )
         ax1.set_xticks(n_vals)
         ax1.set_xticklabels([str(v) for v in n_vals])
-        ax1.legend(loc="best", fontsize=9.5, framealpha=0.9)
+        x1_lo, x1_hi = float(min(n_vals)), float(max(n_vals))
+        x1_pad = 0.08 * (math.log10(x1_hi) - math.log10(x1_lo))
+        ax1.set_xlim(10.0 ** (math.log10(x1_lo) - x1_pad), 10.0 ** (math.log10(x1_hi) + x1_pad))
+        y1_lo, y1_hi = ax1.get_ylim()
+        y1_span = math.log10(y1_hi) - math.log10(y1_lo)
+        ax1.set_ylim(10.0 ** (math.log10(y1_lo) - 0.04 * y1_span), 10.0 ** (math.log10(y1_hi) + 0.14 * y1_span))
+        ax1.legend(loc="upper left", fontsize=11.0, framealpha=0.9)
 
         ax2.loglog(n_vals, fom_on, "o-", color=OKABE_ITO_PALETTE[0], linewidth=2.2, label="Vectorized CSR FOM")
         ax2.loglog(n_vals, np_on, "s--", color=OKABE_ITO_PALETTE[1], linewidth=2.0, label="SymDEIM ROM (NumPy)")
@@ -625,7 +642,13 @@ def run_benchmark(
         finalize_axes(ax2, n_vals, fom_on + np_on + [v for v in nb_on if np.isfinite(v)], x_log=True, y_log=True)
         ax2.set_xticks(n_vals)
         ax2.set_xticklabels([str(v) for v in n_vals])
-        ax2.legend(loc="best", framealpha=0.9)
+        x2_lo, x2_hi = float(min(n_vals)), float(max(n_vals))
+        x2_pad = 0.08 * (math.log10(x2_hi) - math.log10(x2_lo))
+        ax2.set_xlim(10.0 ** (math.log10(x2_lo) - x2_pad), 10.0 ** (math.log10(x2_hi) + x2_pad))
+        y2_lo, y2_hi = ax2.get_ylim()
+        y2_pad = 0.08 * (math.log10(y2_hi) - math.log10(y2_lo))
+        ax2.set_ylim(10.0 ** (math.log10(y2_lo) - y2_pad), 10.0 ** (math.log10(y2_hi) + y2_pad))
+        ax2.legend(loc="upper left", framealpha=0.9)
         fig1.tight_layout()
 
         # Figure 2: Final-time 2D field error (with FOM contours) + Step-1 Newton transition
@@ -633,13 +656,29 @@ def run_benchmark(
         assert best_traj_rom is not None
         err_field = np.abs(traj_fom_rep[:, -1] - best_traj_rom[:, -1]).reshape(nx_top, nx_top)
         fom_field = traj_fom_rep[:, -1].reshape(nx_top, nx_top)
-        im = ax_f.imshow(err_field.T, origin="lower", extent=[0, 1, 0, 1], cmap="viridis", aspect="equal")
+        e_max = float(np.max(err_field))
+        n_milli = max(1, int(math.ceil(e_max * 1e3)))
+        step_m = 1 if n_milli <= 6 else 2
+        if n_milli % step_m != 0:
+            n_milli += step_m - (n_milli % step_m)
+        im = ax_f.imshow(
+            err_field.T * 1e3,
+            origin="lower",
+            extent=[0, 1, 0, 1],
+            cmap="viridis",
+            aspect="equal",
+            vmin=0.0,
+            vmax=float(n_milli),
+        )
         c_1d = np.linspace(1.0 / (nx_top + 1), 1.0 - 1.0 / (nx_top + 1), nx_top)
         ax_f.contour(c_1d, c_1d, fom_field.T, levels=6, colors="white", linewidths=0.8, alpha=0.65)
         ax_f.set_xlabel(r"$x$")
         ax_f.set_ylabel(r"$y$")
         cbar = fig2.colorbar(im, ax=ax_f, fraction=0.046, pad=0.04)
-        cbar.set_label(r"$|u_{\mathrm{FOM}}(x,y,T) - u_{\mathrm{ROM}}(x,y,T)|$")
+        cbar.set_ticks(np.arange(0, n_milli + 1, step_m, dtype=float))
+        cbar.set_label(r"$|\mathbf{u}_{\mathrm{FOM}} - \mathbf{V}\mathbf{u}_{\mathrm{ROM}}|$")
+        cbar.ax.tick_params(labelsize=13)
+        cbar.ax.set_title(r"$\times 10^{-3}$", fontsize=13, loc="left", pad=10)
 
         res_f = np.asarray(res_fom_step1, dtype=float)
         mask_f = (res_f[:-1] > 1e-13) & (res_f[1:] > 1e-14)
@@ -687,12 +726,12 @@ def run_benchmark(
                     label="Slope 2 (quadratic)",
                 )
 
-        xl = s_step1_res[s_low][:-1][(s_step1_res[s_low][:-1] > 1e-13) & (s_step1_res[s_low][1:] > 1e-14)]
-        yl = s_step1_res[s_low][1:][(s_step1_res[s_low][:-1] > 1e-13) & (s_step1_res[s_low][1:] > 1e-14)]
-        if len(xl) >= 3:
-            c_slope1 = 6.0 * (yl[-1] / xl[-1])
-            r_min_l = max(float(xl.min()), y_floor / c_slope1)
-            r_max_l = min(float(xl[1]), 0.1 * float(xf[0]))
+        xh = s_step1_res[s_high][:-1][(s_step1_res[s_high][:-1] > 1e-13) & (s_step1_res[s_high][1:] > 1e-14)]
+        yh = s_step1_res[s_high][1:][(s_step1_res[s_high][:-1] > 1e-13) & (s_step1_res[s_high][1:] > 1e-14)]
+        if len(xh) >= 3:
+            c_slope1 = 0.25 * (yh[-1] / xh[-1])
+            r_min_l = max(float(xh.min()), y_floor / c_slope1)
+            r_max_l = min(float(xh[2]) if len(xh) >= 3 else float(xh[1]), 1e-3)
             if r_max_l > r_min_l * 2.0:
                 r_l = np.logspace(np.log10(r_min_l), np.log10(r_max_l), 50)
                 y_l = c_slope1 * r_l
@@ -716,6 +755,10 @@ def run_benchmark(
             x_log=True,
             y_log=True,
         )
+        for getter, setter in ((ax_n.get_xlim, ax_n.set_xlim), (ax_n.get_ylim, ax_n.set_ylim)):
+            lo, hi = getter()
+            pad = 0.03 * (math.log10(hi) - math.log10(lo))
+            setter(10.0 ** (math.log10(lo) - pad), 10.0 ** (math.log10(hi) + pad))
         ax_n.legend(loc="upper left", framealpha=0.9)
         fig2.tight_layout()
 

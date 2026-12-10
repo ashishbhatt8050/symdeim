@@ -1,4 +1,4 @@
-"""5D parameterized benchmark reproducing Study B of the SymDEIM manuscript.
+"""5D parameterized benchmark reproducing Example 1 of the SymDEIM manuscript.
 
 Evaluates:
     f(x, mu) = 1 / sqrt(||x - mu||_2^2 + 0.1^2)
@@ -281,22 +281,34 @@ def run_benchmark(
         )
 
     if plot or save_dir:
+        import math
         import matplotlib.pyplot as plt
         from _plot_style import (
             OKABE_ITO_PALETTE,
             _adjust_linear_axis,
+            _adjust_log_axis,
             configure_matplotlib,
             finalize_axes,
         )
 
         configure_matplotlib()
+        plt.rcParams.update(
+            {
+                "font.size": 16,
+                "axes.titlesize": 17,
+                "axes.labelsize": 16,
+                "legend.fontsize": 13.5,
+                "xtick.labelsize": 15,
+                "ytick.labelsize": 15,
+            }
+        )
         mean_err_a = [float(np.mean(e)) for e in hist_err_a]
         mean_err_b = [float(np.mean(e)) for e in hist_err_b]
         mean_time_a = [float(np.mean(t)) for t in hist_time_a]
         mean_time_b = [float(np.mean(t)) for t in hist_time_b]
 
         # Figure 1: Existing 5D error and online evaluation time scaling
-        fig1, ax1 = plt.subplots(figsize=(6.4, 4.5))
+        fig1, ax1 = plt.subplots(figsize=(6.8, 4.9))
         ax1.semilogy(
             ell_values,
             mean_err_a,
@@ -318,6 +330,12 @@ def run_benchmark(
         finalize_axes(
             ax1, ell_values, mean_err_a + mean_err_b, y_log=True, explicit_xticks=ell_values
         )
+        # Add clean margins so extreme markers stay inside axes spines
+        xt = np.asarray(ell_values, dtype=float)
+        ax1.set_xlim(xt[0] - 0.06 * (xt[-1] - xt[0]), xt[-1] + 0.06 * (xt[-1] - xt[0]))
+        y1_lo, y1_hi = ax1.get_ylim()
+        y1_pmin, y1_pmax = math.log10(y1_lo), math.log10(y1_hi)
+        ax1.set_ylim(10.0 ** (y1_pmin - 0.18), 10.0 ** (y1_pmax + 0.18))
 
         ax2 = ax1.twinx()
         ax2.plot(
@@ -343,6 +361,9 @@ def run_benchmark(
         _adjust_linear_axis(
             ax2, np.asarray(mean_time_a + mean_time_b, dtype=float), "y"
         )
+        y2_lo, y2_hi = ax2.get_ylim()
+        y2_span = y2_hi - y2_lo
+        ax2.set_ylim(y2_lo - 0.04 * y2_span, y2_hi + 0.04 * y2_span)
 
         h1, l1 = ax1.get_legend_handles_labels()
         h2, l2 = ax2.get_legend_handles_labels()
@@ -352,20 +373,23 @@ def run_benchmark(
             loc="lower center",
             bbox_to_anchor=(0.5, 1.02),
             ncol=2,
+            columnspacing=0.65,
+            handlelength=1.4,
+            handletextpad=0.4,
             framealpha=0.9,
         )
         fig1.tight_layout()
 
-        # Figure 2: Exact symbolic vs. finite-difference spatial Jacobian V-curve
-        fig2, ax_j = plt.subplots(figsize=(6.4, 4.5))
+        # Figure 2: Finite-difference spatial Jacobian V-curve across step sizes h
+        fig2, ax_j = plt.subplots(figsize=(6.8, 4.9))
         h_arr = np.asarray(h_values, dtype=float)
-        sym_line = np.full_like(h_arr, max(sym_np_mean, 1e-16))
         ax_j.loglog(
             h_arr,
             fwd_means,
             "s--",
             color=OKABE_ITO_PALETTE[1],
-            linewidth=2.0,
+            linewidth=2.2,
+            markersize=6.5,
             label="Forward FD",
         )
         ax_j.loglog(
@@ -373,26 +397,26 @@ def run_benchmark(
             cen_means,
             "^:",
             color=OKABE_ITO_PALETTE[2],
-            linewidth=2.0,
-            label="Central FD",
-        )
-        ax_j.loglog(
-            h_arr,
-            sym_line,
-            "o-",
-            color=OKABE_ITO_PALETTE[0],
             linewidth=2.2,
-            label="SymDEIM symbolic",
+            markersize=7.0,
+            label="Central FD",
         )
         ax_j.set_xlabel(r"Finite-difference step size ($h$)")
         ax_j.set_ylabel("Mean relative Frobenius error")
-        finalize_axes(
-            ax_j, h_arr, np.concatenate([fwd_means, cen_means, sym_line]), x_log=True, y_log=True
-        )
+        yj_vals = np.concatenate([fwd_means, cen_means])
+        finalize_axes(ax_j, h_arr, yj_vals, x_log=True, y_log=True)
+        # Ensure outer ticks span the full data range before padding log-scale margins
+        _adjust_log_axis(ax_j, h_arr, "x", max_ticks=4)
+        _adjust_log_axis(ax_j, yj_vals, "y", max_ticks=4)
+        for getter, setter in ((ax_j.get_xlim, ax_j.set_xlim), (ax_j.get_ylim, ax_j.set_ylim)):
+            lo, hi = getter()
+            pad = 0.05 * (math.log10(hi) - math.log10(lo))
+            setter(10.0 ** (math.log10(lo) - pad), 10.0 ** (math.log10(hi) + pad))
+
         ax_j.legend(
             loc="lower center",
             bbox_to_anchor=(0.5, 1.02),
-            ncol=3,
+            ncol=2,
             framealpha=0.9,
         )
         fig2.tight_layout()

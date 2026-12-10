@@ -1,4 +1,4 @@
-"""2D parameterized benchmark reproducing Sections 3.2 and 3.4 of the SymDEIM manuscript.
+"""Supplementary 2D parameterized scalar DEIM and spatial-Jacobian benchmark.
 
 Evaluates:
     f(x, y, mu1, mu2) = 1 / sqrt((x - mu1)^2 + (y - mu2)^2 + 0.1^2)

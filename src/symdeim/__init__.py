@@ -17,7 +17,7 @@ from .selection import (
     select_indices,
     selection_matrix,
 )
-from .symbolic import discover_stencil, restrict_expression
+from .symbolic import discover_row_stencils, discover_stencil, restrict_expression
 
 __version__ = "0.1.0"
 
@@ -30,6 +30,7 @@ __all__ = [
     "__version__",
     "apply_cse",
     "compile_expression",
+    "discover_row_stencils",
     "discover_stencil",
     "greedy_deim",
     "interpolation_matrix",

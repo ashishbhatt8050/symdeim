@@ -1,4 +1,4 @@
-"""1D scalar benchmark reproducing Section 3.1 of the SymDEIM manuscript.
+"""Supplementary 1D parameterized scalar DEIM benchmark.
 
 Compares SymDEIM symbolic compiled evaluation (Method A) against traditional
 numerical index slicing (Method B) for Greedy DEIM and QDEIM on:

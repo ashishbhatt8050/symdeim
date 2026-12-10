@@ -1,18 +1,23 @@
 # SymDEIM
 
-**SymDEIM** (`symdeim`) is an open-source Python framework for **Symbolic Discrete Empirical Interpolation** and **automated analytical derivative compilation** in nonlinear model order reduction (MOR).
+**SymDEIM** (`symdeim` v0.1.0) is an open-source Python framework for **Symbolic Discrete Empirical Interpolation (DEIM/QDEIM)**, **Sparse Matrix DEIM (SMDEIM)**, and **automated $\mathcal{O}(\ell + s)$ symbolic derivative compilation** in nonlinear model order reduction (MOR).
 
-By combining empirical index selection (Greedy DEIM and QDEIM) with computer algebra via [SymPy](https://www.sympy.org/), `SymDEIM` performs row restriction ($\bm{E}^\top \bm{f}$) symbolically in an offline stage, automatically discovers input stencils via `free_symbols`, eliminates common subexpressions (`sympy.cse`), and compiles optimized numerical callables for function, Jacobian, and Hessian evaluation targeting NumPy or Numba.
+By combining empirical interpolation index selection (Greedy DEIM and QDEIM) with computer algebra via [SymPy](https://www.sympy.org/), `SymDEIM` performs vector row restriction ($\mathbf{E}^\top \mathbf{f}$) and targeted $\mathcal{O}(s)$ sparse Jacobian entry differentiation directly on symbolic residuals *before* abstract syntax tree (AST) substitution and code generation. Active state/parameter dependencies (*stencils*) are extracted automatically via `free_symbols`, common subexpressions are factored using `sympy.cse`, and compact kernels are compiled to vectorized `NumPy` or LLVM just-in-time (JIT) `Numba` callables with native offline/online `pyMOR` integration.
 
 ## Key Features
 
-- **Empirical Index Selection (`symdeim.selection`)**: Greedy DEIM (Chaturantabut & Sorensen, 2010) and QDEIM via column-pivoted QR factorization (Drmač & Gugercin, 2016).
-- **Symbolic Row Restriction & Stencil Discovery (`symdeim.symbolic`)**: Slices symbolic expressions to selected interpolation rows and automatically extracts active state/parameter stencils via `free_symbols`.
-- **Automated Derivative Derivation (`symdeim.diff`)**: Exact symbolic Jacobians and Hessians without finite-difference truncation error or manual tensor derivation.
-- **CSE-Optimized Code Generation (`symdeim.codegen`)**: Common subexpression elimination (`sympy.cse`) and `sympy.lambdify` compilation targeting NumPy and optional Numba backends.
-- **Drop-in `pyMOR` Adapter (`symdeim.pymor_adapter`)**: `SymDEIMOperator` subclasses `pymor.operators.interface.Operator`, automating `apply`, `restricted(dofs)` (stencil discovery), and exact analytical `jacobian` (`NumpyMatrixOperator`) for `EmpiricalInterpolatedOperator` and Newton solvers.
+- **Empirical Index Selection (`symdeim.selection`)**: Greedy DEIM (Chaturantabut & Sorensen, 2010) and column-pivoted QR-based QDEIM (Drmač & Gugercin, 2016) index selectors (`qdeim`, `greedy_deim`, `select_indices`), plus selection and interpolation matrices.
+- **Symbolic Restriction & Stencil Discovery (`symdeim.symbolic`)**: Slice-first $\mathcal{O}(\ell)$ symbolic restriction (`restrict_expression`) and automatic active-input stencil discovery (`discover_stencil`, `discover_row_stencils`) supporting both symbol tuples and `sympy.IndexedBase` expressions.
+- **Analytical & Targeted $\mathcal{O}(s)$ Differentiation (`symdeim.diff`)**: Exact symbolic Jacobians (`symbolic_jacobian`), full sparse Jacobians (`symbolic_sparse_jacobian`), targeted $\mathcal{O}(s)$ entry-only differentiation directly from residuals (`symbolic_sparse_jacobian_entries`), and Hessians (`symbolic_hessian`).
+- **CSE-Optimized Code Generation (`symdeim.codegen`)**: Common subexpression elimination (`apply_cse`), local-token AST replacement, and kernel compilation (`compile_expression`) targeting `NumPy` and `Numba` (`@numba.njit`).
+- **Sparse Matrix DEIM (`symdeim.mdeim`)**: `SparseMatrixDEIM` implements SMDEIM (Ştefănescu & Sandu, 2017) with fixed POD rank $s$ or energy threshold $\epsilon_{\mathrm{POD}}$ (`from_snapshots`), targeted $\mathcal{O}(s)$ residual compilation (`compile_from_residual`), offline Galerkin tensor projection (`project_basis`), and $\mathcal{O}(s\,r^2)$ reduced reconstruction (`reconstruct_reduced`).
+- **Offline/Online `pyMOR` Integration (`symdeim.pymor_adapter`)**: `SymDEIMOperator` and `SymDEIMHyperReducedOperator` enforce strict $n$-independent online evaluation via `V_f_stencil`, `V_jac_stencil`, and pre-projected DEIM/SMDEIM bases, integrating directly with `pyMOR` nonlinear and time-stepping solvers.
 
-## Installation
+## Dependencies and Installation
+
+- **Python**: `>= 3.9` (verified on Python `3.14.4`)
+- **Core dependencies**: `numpy>=1.22`, `scipy>=1.9`, `sympy>=1.11`
+- **Optional extras**: `numba>=0.57`, `pymor>=2023.2`, `matplotlib>=3.6`, `pytest>=7.0`
 
 Core installation:
 
@@ -20,89 +25,117 @@ Core installation:
 pip install -e .
 ```
 
-With optional backends (`numba`, `pymor`, or development tools):
+With optional backends (`numba`, `pymor`, and developer/plotting tools):
 
 ```bash
-pip install -e ".[numba,pymor,dev]"
+pip install -e ".[all,dev]"
 ```
 
 ## Quick Start
+
+### 1. Scalar-Template Vector DEIM + Spatial Jacobian (`SymDEIM`)
 
 ```python
 import numpy as np
 import sympy as sp
 from symdeim import SymDEIM
 
-# 1. Construct POD basis U of shape (n_spatial, ell) from snapshots
-x_grid = np.linspace(-1.0, 1.0, 500)
-mu_train = np.linspace(1.0, np.pi, 31)
-snapshots = np.column_stack([
-    (1.0 - x_grid) * np.cos(3.0 * np.pi * m * (x_grid + 1.0)) * np.exp(-(1.0 + x_grid) * m)
-    for m in mu_train
-])
-U, _, _ = np.linalg.svd(snapshots, full_matrices=False)
-U_deim = U[:, :10]
+x_syms, mu_syms = sp.symbols("x_:5"), sp.symbols("mu_:5")
+r_sq = sum((xk - mk) ** 2 for xk, mk in zip(x_syms, mu_syms))
+f_expr = 1 / sp.sqrt(r_sq + sp.Float(0.1) ** 2)
 
-# 2. Initialize SymDEIM and select interpolation nodes
-deim = SymDEIM(basis=U_deim, method="qdeim", coords=x_grid)
-
-# 3. Define symbolic expression and compile row-restricted function + Jacobian
-x, mu = sp.symbols("x mu")
-f_expr = (1 - x) * sp.cos(3 * sp.pi * mu * (x + 1)) * sp.exp(-(1 + x) * mu)
-
+deim = SymDEIM(basis=U, method="qdeim", coords=coords)
 eval_f, eval_jac = deim.compile(
     expr=f_expr,
-    spatial_coords=[x],
-    parameters=[mu],
+    spatial_coords=x_syms,
+    parameters=mu_syms,
+    wrt=x_syms,
     compute_jacobian=True,
-    backend="numpy",
+    backend="numba",
 )
 
-# 4. Online evaluation at unseen parameter
-mu_test = 2.15
-f_approx = deim.reconstruct(eval_f(mu_test))
-jac_approx = deim.reconstruct(eval_jac(mu_test))
+f_approx = deim.reconstruct(eval_f(*mu_test))
+jac_sel = eval_jac(*mu_test)  # exact (ell, 5) spatial Jacobian df/dx
 ```
 
-## `pyMOR` Integration
+### 2. Targeted $\mathcal{O}(s)$ SMDEIM + `pyMOR` Hyper-Reduced Operator
 
 ```python
-import sympy as sp
-from pymor.algorithms.ei import deim
-from pymor.operators.ei import EmpiricalInterpolatedOperator
-from symdeim.pymor_adapter import SymDEIMOperator
+from symdeim import SparseMatrixDEIM, SymDEIMHyperReducedOperator
 
-# Define symbolic vector operator f(u, mu)
-# op = SymDEIMOperator(expr=f_vec, state_vars=u_syms, parameters={"mu": mu_sym})
-# dofs, cb, _ = deim(snapshots_va, modes=10)
-# ei_op = EmpiricalInterpolatedOperator(op, dofs, cb, triangular=False)
+smdeim = SparseMatrixDEIM.from_snapshots(
+    jac_nz_snaps, nz_rows, nz_cols, (n, n), s=48, method="qdeim"
+)
+hr_op = SymDEIMHyperReducedOperator(
+    basis=rb,
+    f_deim=f_deim,
+    smdeim=smdeim,
+    expr=nl_expr,
+    state_vars=u_syms,
+    parameter_symbols={"mu1": mu1_sym, "mu2": mu2_sym},
+    backend="numba",
+)
+# Online reduced calls (no n-dimensional lifting):
+# hr_op.apply(u_r_va, mu=mu), hr_op.jacobian(u_r_va, mu=mu)
 ```
 
 ## Package Layout
 
 ```text
-src/symdeim/
-├── __init__.py       # Public exports (SymDEIM, selection helpers)
-├── selection.py      # Greedy DEIM and QDEIM algorithms
-├── symbolic.py       # Symbolic row restriction and stencil discovery
-├── diff.py           # Symbolic Jacobian and Hessian derivation
-├── codegen.py        # CSE + lambdify compilation (NumPy / Numba)
-├── core.py           # High-level SymDEIM offline-online API
-└── pymor_adapter.py  # Optional pyMOR Operator adapter (SymDEIMOperator)
-examples/             # 1D, 2D, 5D benchmarks and pyMOR PDE integration
-tests/                # pytest unit and integration tests
+symdeim/
+├── pyproject.toml
+├── LICENSE
+├── CITATION.cff
+├── README.md
+├── src/symdeim/
+│   ├── __init__.py               # Public package exports
+│   ├── selection.py              # Greedy DEIM and QDEIM index selectors
+│   ├── symbolic.py               # O(ell) restriction and free_symbols stencil discovery
+│   ├── diff.py                   # Dense, sparse, O(s) targeted entry, and Hessian diff
+│   ├── codegen.py                # apply_cse and NumPy/Numba kernel compilation
+│   ├── core.py                   # High-level SymDEIM offline-online API
+│   ├── mdeim.py                  # SparseMatrixDEIM with targeted O(s) compilation
+│   └── pymor_adapter.py          # SymDEIMOperator & SymDEIMHyperReducedOperator
+├── examples/
+│   ├── _plot_style.py            # Shared publication figure formatting helpers
+│   ├── benchmark_5d.py           # Example 1: 5D kernel, CSE ablation, FD comparison
+│   ├── benchmark_smdeim.py       # Example 2 (left): 1D PDE SMDEIM rank scaling
+│   ├── pymor_pde_integration.py  # Example 2 (right): pyMOR 1D PDE Newton convergence
+│   ├── benchmark_2d_allen_cahn.py# Example 3: 2D Allen-Cahn O(s) scaling & speedup
+│   ├── benchmark_1d.py           # Supplementary 1D scalar DEIM demo
+│   └── benchmark_2d.py           # Supplementary 2D scalar DEIM + spatial Jacobian demo
+├── tests/
+│   ├── test_selection.py
+│   ├── test_symbolic_and_diff.py
+│   ├── test_codegen_and_core.py
+│   ├── test_mdeim.py
+│   └── test_pymor_adapter.py
+└── data/                         # Sample test/benchmark logs and generated PDF figures
 ```
 
-## Running Tests and Examples
+## Running Tests and Reproducing Manuscript Benchmarks
+
+Run the full automated test suite:
 
 ```bash
-pytest
-python examples/benchmark_1d.py
-python examples/benchmark_2d.py
-python examples/benchmark_5d.py
-python examples/pymor_pde_integration.py
+pytest -v
 ```
 
-## License
+Run the three manuscript studies (and optionally regenerate the publication figures into `data/`):
 
-Released under the [MIT License](LICENSE).
+```bash
+python examples/benchmark_5d.py --save-dir data
+python examples/benchmark_smdeim.py --save-dir data
+python examples/pymor_pde_integration.py --save-dir data
+python examples/benchmark_2d_allen_cahn.py --save-dir data
+```
+
+Sample outputs from `pytest -v` and all four manuscript benchmark scripts are included in `data/pytest_run.log` and `data/examples_run.log`.
+
+## AI-Assisted Development Disclosure
+
+Substantive parts of the `SymDEIM` codebase, unit and integration test suite (`tests/`), benchmark and plotting scripts (`examples/`), and documentation (`README.md`) were developed with the assistance of Google's Gemini AI model. Following generation, the author thoroughly reviewed, tested, verified, and edited all software implementations, numerical experiments, and documentation, and takes full responsibility for the accuracy and integrity of this repository.
+
+## Citation and License
+
+Released under the [MIT License](LICENSE). See [CITATION.cff](CITATION.cff) for software citation metadata.

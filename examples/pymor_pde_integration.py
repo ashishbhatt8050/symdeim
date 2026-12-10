@@ -263,47 +263,28 @@ def main(
     print("=" * 78)
 
     if plot or save_dir:
+        import math
         import matplotlib.pyplot as plt
         from _plot_style import OKABE_ITO_PALETTE, configure_matplotlib, finalize_axes
 
         configure_matplotlib()
         plt.rcParams.update(
             {
-                key: plt.rcParams[key] + 4
-                for key in (
-                    "font.size",
-                    "axes.titlesize",
-                    "axes.labelsize",
-                    "legend.fontsize",
-                    "xtick.labelsize",
-                    "ytick.labelsize",
-                )
+                "font.size": 14,
+                "axes.titlesize": 15,
+                "axes.labelsize": 14,
+                "legend.fontsize": 12,
+                "xtick.labelsize": 13,
+                "ytick.labelsize": 13,
             }
         )
-        u_fom_np = u_fom.to_numpy()[:, 0]
-        u_rom_np = results[best_s]["u_rom_full"].to_numpy()[:, 0]  # type: ignore[union-attr]
 
-        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.2, 4.6))
+        fig, ax = plt.subplots(figsize=(6.4, 4.5))
 
-        # Panel 1: Solution profile
-        ax1.plot(x_grid, u_fom_np, "-", color=OKABE_ITO_PALETTE[0], linewidth=2.2, label="FOM")
-        ax1.plot(
-            x_grid,
-            u_rom_np,
-            "--",
-            color=OKABE_ITO_PALETTE[1],
-            linewidth=2.0,
-            label=rf"SMDEIM ROM ($s={best_s}$)",
-        )
-        ax1.set_xlabel(r"Spatial coordinate $x$")
-        ax1.set_ylabel(r"Solution $u(x)$")
-        finalize_axes(ax1, x_grid, np.concatenate([u_fom_np, u_rom_np]))
-        ax1.legend(framealpha=0.9)
-
-        # Panel 2: Quasi-Newton vs. quadratic convergence across the reported transition pair
+        # Quasi-Newton vs. quadratic convergence across the reported transition pair
         mask_fom = (res_fom[:-1] > 1e-13) & (res_fom[1:] > 1e-14)
         xf, yf = res_fom[:-1][mask_fom], res_fom[1:][mask_fom]
-        ax2.loglog(xf, yf, "o-", color=OKABE_ITO_PALETTE[0], linewidth=2.0, label="FOM (exact)")
+        ax.loglog(xf, yf, "o-", color=OKABE_ITO_PALETTE[0], linewidth=2.0, label="FOM (exact)")
 
         all_x2 = [xf]
         all_y2 = [yf]
@@ -318,7 +299,7 @@ def main(
             mask_s = (res_s[:-1] > 1e-13) & (res_s[1:] > 1e-14)
             xs, ys = res_s[:-1][mask_s], res_s[1:][mask_s]
             color, marker_line = rank_styles[idx_s % len(rank_styles)]
-            ax2.loglog(
+            ax.loglog(
                 xs,
                 ys,
                 marker_line,
@@ -332,7 +313,6 @@ def main(
 
         # Reference lines: offset vertically from data curves so both slopes remain unobstructed
         y_floor = 0.3 * min(float(np.min(y)) for y in all_y2)
-        c_slope2 = 0.15 * (yf[max(1, len(xf) - 3)] / (xf[max(1, len(xf) - 3)] ** 2))
         if len(xf) >= 3:
             anchor_q = max(1, len(xf) - 3)
             c_slope2 = 0.15 * (yf[anchor_q] / (xf[anchor_q] ** 2))
@@ -342,7 +322,7 @@ def main(
             y_q = c_slope2 * (r_q**2)
             all_x2.append(r_q)
             all_y2.append(y_q)
-            ax2.loglog(
+            ax.loglog(
                 r_q,
                 y_q,
                 linestyle=(0, (1.5, 2.0)),
@@ -367,7 +347,7 @@ def main(
                 y_l = c_slope1 * r_l
                 all_x2.append(r_l)
                 all_y2.append(y_l)
-                ax2.loglog(
+                ax.loglog(
                     r_l,
                     y_l,
                     linestyle=(0, (6, 2, 1.5, 2)),
@@ -376,10 +356,14 @@ def main(
                     label="Slope 1 (quasi-Newton)",
                 )
 
-        ax2.set_xlabel(r"Current residual $\|r_k\|_2$")
-        ax2.set_ylabel(r"Next residual $\|r_{k+1}\|_2$")
-        finalize_axes(ax2, np.concatenate(all_x2), np.concatenate(all_y2), x_log=True, y_log=True)
-        ax2.legend(loc="upper left", fontsize=13, framealpha=0.9)
+        ax.set_xlabel(r"Current residual $\|r_k\|_2$")
+        ax.set_ylabel(r"Next residual $\|r_{k+1}\|_2$")
+        finalize_axes(ax, np.concatenate(all_x2), np.concatenate(all_y2), x_log=True, y_log=True)
+        for getter, setter in ((ax.get_xlim, ax.set_xlim), (ax.get_ylim, ax.set_ylim)):
+            lo, hi = getter()
+            pad = 0.03 * (math.log10(hi) - math.log10(lo))
+            setter(10.0 ** (math.log10(lo) - pad), 10.0 ** (math.log10(hi) + pad))
+        ax.legend(loc="upper left", framealpha=0.9)
 
         fig.tight_layout()
         if save_dir:

@@ -6,17 +6,21 @@ authors:
     affiliation: "Vellore Institute of Technology"
     email: "ashish.bhatt@vit.ac.in"
     orcid: "https://orcid.org/0000-0001-6723-8513"
-title: "SymDEIM: Symbolic Discrete Empirical Interpolation and Automated Derivative Compilation in Nonlinear Model Order Reduction"
+title: "SymDEIM: A Python Framework for Symbolic Discrete Empirical Interpolation and Automated Derivative Compilation in Nonlinear Model Order Reduction"
 version: 0.1.0
-date-released: 2026-11-28
+date-released: 2026-12-10
 url: "https://github.com/ashishbhatt8050/symdeim"
-repository-code: "https://github.com/ashishbhatt8050/symdeim"
+repository-code: "https://github.com/ashishbhatt8050/symdeim.git"
 license: MIT
 keywords:
   - discrete empirical interpolation
+  - sparse matrix deim
+  - smdeim
+  - qdeim
   - model order reduction
   - hyper-reduction
   - symbolic computation
   - automated differentiation
   - sympy
+  - numba
   - pymor

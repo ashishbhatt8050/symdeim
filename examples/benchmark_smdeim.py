@@ -130,6 +130,7 @@ def run_benchmark(
         )
 
     if plot or save_dir:
+        import math
         import matplotlib.pyplot as plt
         from _plot_style import (
             OKABE_ITO_PALETTE,
@@ -139,6 +140,16 @@ def run_benchmark(
         )
 
         configure_matplotlib()
+        plt.rcParams.update(
+            {
+                "font.size": 14,
+                "axes.titlesize": 15,
+                "axes.labelsize": 14,
+                "legend.fontsize": 12,
+                "xtick.labelsize": 13,
+                "ytick.labelsize": 13,
+            }
+        )
         fig, ax1 = plt.subplots(figsize=(6.4, 4.5))
         ax1.semilogy(
             ell_values,
@@ -152,6 +163,11 @@ def run_benchmark(
         ax1.set_ylabel("Mean relative Frobenius error", color=OKABE_ITO_PALETTE[0])
         ax1.tick_params(axis="y", colors=OKABE_ITO_PALETTE[0])
         finalize_axes(ax1, ell_values, mean_errs, y_log=True, explicit_xticks=ell_values)
+        xt = np.asarray(ell_values, dtype=float)
+        ax1.set_xlim(xt[0] - 0.06 * (xt[-1] - xt[0]), xt[-1] + 0.06 * (xt[-1] - xt[0]))
+        y1_lo, y1_hi = ax1.get_ylim()
+        y1_pmin, y1_hi_log = math.log10(y1_lo), math.log10(y1_hi)
+        ax1.set_ylim(10.0 ** (y1_pmin - 0.35), 10.0 ** (y1_hi_log + 0.35))
 
         ax2 = ax1.twinx()
         ax2.plot(
@@ -167,6 +183,9 @@ def run_benchmark(
         ax2.spines["top"].set_visible(False)
         ax2.spines["right"].set_visible(True)
         _adjust_linear_axis(ax2, np.asarray(mean_times, dtype=float), "y")
+        y2_lo, y2_hi = ax2.get_ylim()
+        y2_span = y2_hi - y2_lo
+        ax2.set_ylim(y2_lo - 0.04 * y2_span, y2_hi + 0.04 * y2_span)
 
         fig.tight_layout()
         if save_dir:
